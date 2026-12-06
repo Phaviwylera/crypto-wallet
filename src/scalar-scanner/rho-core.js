@@ -10,6 +10,17 @@ export const SECP256K1_FIELD = BigInt('0xfffffffffffffffffffffffffffffffffffffff
 export const DEFAULT_MAX_ITERATIONS = 2_000_000;
 export const MAX_ALLOWED_ITERATIONS = 50_000_000;
 export const ITERATION_PRESETS = [10_000, 100_000, 500_000, 2_000_000];
+export const MAX_TIME_BUDGET_SECONDS = 86_400;
+export const TIME_BUDGET_PRESETS = [
+  { seconds: 0, label: 'Off' },
+  { seconds: 30, label: '30s' },
+  { seconds: 60, label: '1m' },
+  { seconds: 300, label: '5m' },
+  { seconds: 900, label: '15m' },
+  { seconds: 3600, label: '1h' },
+];
+const UNIVERSE_AGE_YEARS = 1.38e10;
+const MS_PER_YEAR = 365.25 * 24 * 3600 * 1000;
 
 // Verified prime-order curves of the same Koblitz form y² = x³ + 7 (mod p) as secp256k1.
 // All satisfy n prime, n !== p (non-anomalous), and n * G = infinity.
@@ -232,12 +243,22 @@ export function validateTargetPair(addressInput, publicKeyInput) {
   };
 }
 
-export function validateRhoOptions({ maxIterations, startA = '1', startB = '0', order = SECP256K1_ORDER }) {
+export function validateRhoOptions({ maxIterations, maxSeconds = '', startA = '1', startB = '0', order = SECP256K1_ORDER }) {
   const iterStr = String(maxIterations ?? '').trim().replace(/[,\s_]/g, '');
   if (!/^\d+$/.test(iterStr)) throw new Error('Max iterations must be a whole positive integer.');
   const maxIter = Number(iterStr);
   if (!Number.isSafeInteger(maxIter) || maxIter < 1 || maxIter > MAX_ALLOWED_ITERATIONS) {
     throw new Error(`Max iterations must be between 1 and ${MAX_ALLOWED_ITERATIONS.toLocaleString('en-US')}.`);
+  }
+  const secStr = String(maxSeconds ?? '').trim().replace(/[,\s_]/g, '');
+  let parsedMaxSeconds = null;
+  if (secStr !== '' && secStr !== '0') {
+    if (!/^\d+$/.test(secStr)) throw new Error('Time budget must be empty, 0 (off), or a whole number of seconds.');
+    const secNum = Number(secStr);
+    if (!Number.isSafeInteger(secNum) || secNum < 1 || secNum > MAX_TIME_BUDGET_SECONDS) {
+      throw new Error(`Time budget must be between 1 and ${MAX_TIME_BUDGET_SECONDS.toLocaleString('en-US')} seconds (24 hours).`);
+    }
+    parsedMaxSeconds = secNum;
   }
   const parseCoeff = (raw, label) => {
     const clean = String(raw ?? '').trim().replace(/[,\s_]/g, '');
@@ -249,7 +270,7 @@ export function validateRhoOptions({ maxIterations, startA = '1', startB = '0', 
   const a0 = parseCoeff(startA, 'Seed a₀');
   const b0 = parseCoeff(startB, 'Seed b₀');
   if (a0 === 0n && b0 === 0n) throw new Error('Seed coefficients (a₀, b₀) cannot both be 0.');
-  return { maxIterations: maxIter, startA: a0, startB: b0 };
+  return { maxIterations: maxIter, maxSeconds: parsedMaxSeconds, startA: a0, startB: b0 };
 }
 
 export function initSecpPoint(startA, startB, targetPoint) {
@@ -439,4 +460,243 @@ export function birthdayProbabilityDisplay(iterations, order) {
   if (prob >= 0.9999) return '> 99.99%';
   if (prob >= 0.0001) return `${(prob * 100).toFixed(2)}%`;
   return `${(prob * 100).toExponential(2)}%`;
+}
+
+// Rayleigh / birthday collision distribution quantiles for a prime-order group n.
+export function estimateCollisionDistribution(order) {
+  const nNum = Number(order);
+  if (!Number.isFinite(nNum) || nNum <= 0) {
+    return { expectedMean: Infinity, medianP50: Infinity, tailP90: Infinity, tailP99: Infinity, isAstronomical: true };
+  }
+  const sqrtN = Math.sqrt(nNum);
+  const expectedMean = Math.sqrt(Math.PI / 2) * sqrtN;
+  return {
+    expectedMean,
+    medianP50: Math.sqrt(2 * Math.LN2) * sqrtN,
+    tailP90: Math.sqrt(2 * Math.LN10) * sqrtN,
+    tailP99: Math.sqrt(2 * Math.log(100)) * sqrtN,
+    isAstronomical: nNum > 1e18,
+  };
+}
+
+export function formatLongEta(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return 'measuring…';
+  if (!Number.isFinite(ms)) return '≫ universe age';
+  const safe = Math.max(0, ms);
+  if (safe < 24 * 3600 * 1000) return formatDuration(safe);
+  const days = safe / (24 * 3600 * 1000);
+  if (days < 365.25) return `${days.toFixed(1)} days`;
+  const years = safe / MS_PER_YEAR;
+  if (years < 1e6) return `${years.toLocaleString('en-US', { maximumFractionDigits: 1 })} yrs`;
+  if (years > UNIVERSE_AGE_YEARS) return `~${years.toExponential(1)} yrs (≫ universe age)`;
+  return `~${years.toExponential(1)} yrs`;
+}
+
+export function formatCountCompact(value) {
+  if (!Number.isFinite(value)) return '∞';
+  if (value >= 1e12) return `~${value.toExponential(2)}`;
+  return `~${Math.round(value).toLocaleString('en-US')}`;
+}
+
+// Compares the deterministic hard-stop budget (iteration cap & optional wall-clock limit)
+// against the statistical average collision ETA and right-tail quantiles.
+export function evaluateBudgetStatus({
+  iteration = 0,
+  maxIterations,
+  elapsedMs = 0,
+  maxSeconds = null,
+  ratePerSec = 0,
+  order = SECP256K1_ORDER,
+}) {
+  const dist = estimateCollisionDistribution(order);
+  const hasRate = Number.isFinite(ratePerSec) && ratePerSec > 0;
+  const remainingIters = Math.max(0, maxIterations - iteration);
+  const capEtaMs = hasRate ? (remainingIters / ratePerSec) * 1000 : null;
+  const timeBudgetRemainingMs = maxSeconds ? Math.max(0, maxSeconds * 1000 - elapsedMs) : null;
+
+  let effectiveHardStopMs = capEtaMs;
+  let bindingHardStop = 'iteration_cap';
+  if (timeBudgetRemainingMs !== null) {
+    if (capEtaMs === null || timeBudgetRemainingMs < capEtaMs) {
+      effectiveHardStopMs = timeBudgetRemainingMs;
+      bindingHardStop = 'time_budget';
+    }
+  }
+
+  const avgCollisionEtaMs = hasRate ? (dist.expectedMean / ratePerSec) * 1000 : null;
+  const tailP90EtaMs = hasRate ? (dist.tailP90 / ratePerSec) * 1000 : null;
+  const tailP99EtaMs = hasRate ? (dist.tailP99 / ratePerSec) * 1000 : null;
+  const meanRatio = dist.expectedMean > 0 ? iteration / dist.expectedMean : 0;
+  const inWorstCaseTail = !dist.isAstronomical && iteration > dist.expectedMean;
+  const avgExceedsIterCap = dist.expectedMean > maxIterations;
+  const avgExceedsTimeBudget = maxSeconds !== null && avgCollisionEtaMs !== null && avgCollisionEtaMs > maxSeconds * 1000;
+  const avgExceedsHardCap = dist.isAstronomical || avgExceedsIterCap || avgExceedsTimeBudget;
+
+  let advisoryLevel = 'within_budget';
+  let advisoryBadge = 'WITHIN BUDGET';
+  let advisoryText = `Average collision (${formatCountCompact(dist.expectedMean)} iters; P90 ${formatCountCompact(dist.tailP90)}, P99 ${formatCountCompact(dist.tailP99)}) fits inside the ${maxIterations.toLocaleString('en-US')} hard-stop cap.`;
+
+  if (inWorstCaseTail) {
+    advisoryLevel = 'tail';
+    advisoryBadge = `TAIL · ${meanRatio.toFixed(2)}× AVG`;
+    advisoryText = `Walk has passed the average collision count (${formatCountCompact(dist.expectedMean)}). Average ETA is misleading in the right tail — hard stop at ${maxIterations.toLocaleString('en-US')} iterations${maxSeconds ? ` / ${maxSeconds}s` : ''} remains enforced.`;
+  } else if (avgExceedsHardCap) {
+    advisoryLevel = 'hard_stop';
+    advisoryBadge = 'HARD STOP ENFORCED';
+    advisoryText = dist.isAstronomical
+      ? `Average collision requires √(πn/2) ≈ 4.26×10³⁸ steps (≈ 2¹²⁸·³). Treat ${maxIterations.toLocaleString('en-US')} iterations${maxSeconds ? ` (or ${maxSeconds}s)` : ''} as a strict hard stop, then review post-processing.`
+      : `Average collision (${formatCountCompact(dist.expectedMean)} iters) exceeds your current budget (${maxIterations.toLocaleString('en-US')} iters${maxSeconds ? ` / ${maxSeconds}s` : ''}). The hard stop will halt on schedule and move to post-processing.`;
+  }
+
+  return {
+    distribution: dist,
+    remainingIters,
+    capEtaMs,
+    timeBudgetRemainingMs,
+    effectiveHardStopMs,
+    bindingHardStop,
+    avgCollisionEtaMs,
+    tailP90EtaMs,
+    tailP99EtaMs,
+    meanRatio,
+    inWorstCaseTail,
+    avgExceedsHardCap,
+    advisoryLevel,
+    advisoryBadge,
+    advisoryText,
+  };
+}
+
+export function buildPostProcessingReport(run) {
+  const executed = Math.max(0, Number(run.iteration) || 0);
+  const cap = Math.max(1, Number(run.maxIterations) || 1);
+  const saved = Math.max(0, cap - executed);
+  const budgetUsedPercent = Math.min(100, (executed / cap) * 100);
+  const budgetSavedPercent = Math.max(0, (saved / cap) * 100);
+  const haltedEarly = run.status === 'collision' || run.status === 'degenerate'
+    ? executed < cap
+    : (run.status === 'time_limit' || run.status === 'stopped') && executed < cap;
+
+  const stopMetaMap = {
+    collision: {
+      stopCode: 'EARLY_COLLISION',
+      stopTitle: haltedEarly ? 'Early halt — collision detected (Rᵢ = R₂ᵢ)' : 'Collision detected at final iteration (Rᵢ = R₂ᵢ)',
+      nextAction: run.mode === 'toy'
+        ? 'Scalar solved from the exact linear congruence and independently verified via d × G = P. Try another curve size or seed to observe collision variance.'
+        : 'Scalar solved from the congruence and verified via d × G = P. Export or copy carefully; keep real private keys secret.',
+    },
+    degenerate: {
+      stopCode: 'EARLY_DEGENERATE',
+      stopTitle: 'Early halt — degenerate collision (bₕ ≡ bₜ mod n)',
+      nextAction: 'Randomize the starting walk seed (a₀, b₀) and re-run so the walk takes an independent cycle with invertible (bₕ − bₜ).',
+    },
+    timeout: {
+      stopCode: 'HARD_STOP_ITERATIONS',
+      stopTitle: `Hard stop — ${cap.toLocaleString('en-US')} iteration cap reached`,
+      nextAction: run.mode === 'secp256k1'
+        ? 'Accept this hard stop and export the JSON post-processing log. Extending iterations on 256-bit secp256k1 will not practically reach √(πn/2) ≈ 2¹²⁸·³.'
+        : 'The walk hit your iteration cap (possibly a right-tail cycle). Increase the cap or randomize (a₀, b₀) to start a fresh walk.',
+    },
+    time_limit: {
+      stopCode: 'HARD_STOP_TIME',
+      stopTitle: `Hard stop — ${run.maxSeconds}s time budget reached`,
+      nextAction: run.mode === 'secp256k1'
+        ? 'Time budget protected your session. Export the checkpoint & telemetry JSON below rather than running indefinitely.'
+        : 'Time cap halted the run cleanly. Raise the time budget or randomize (a₀, b₀) if exploring a larger toy curve.',
+    },
+    stopped: {
+      stopCode: 'MANUAL_STOP',
+      stopTitle: 'Stopped manually — moved to post-processing',
+      nextAction: 'Partial walk state and branch distribution are captured below. Export the JSON report or adjust budget before starting another run.',
+    },
+    error: {
+      stopCode: 'WORKER_ERROR',
+      stopTitle: 'Halted due to worker error',
+      nextAction: run.message || 'Check target inputs and reset the workspace.',
+    },
+  };
+  const meta = stopMetaMap[run.status] ?? stopMetaMap.stopped;
+
+  const bc = run.branchCounts ?? { dbl: 0, addG: 0, addP: 0, inf: 0 };
+  const totalOps = (bc.dbl || 0) + (bc.addG || 0) + (bc.addP || 0) + (bc.inf || 0);
+  const nonInf = (bc.dbl || 0) + (bc.addG || 0) + (bc.addP || 0);
+  const pct = (count, denom) => (denom > 0 ? (count / denom) * 100 : 0);
+  const dblPct = pct(bc.dbl || 0, nonInf);
+  const addGPct = pct(bc.addG || 0, nonInf);
+  const addPPct = pct(bc.addP || 0, nonInf);
+  const maxSkewPct = nonInf > 0
+    ? Math.max(Math.abs(dblPct - 33.333), Math.abs(addGPct - 33.333), Math.abs(addPPct - 33.333))
+    : 0;
+  const branchStatus = nonInf < 30 ? 'small_sample' : maxSkewPct <= 8 ? 'balanced' : 'skewed';
+
+  const dist = estimateCollisionDistribution(run.order);
+  const meanRatio = dist.expectedMean > 0 ? executed / dist.expectedMean : 0;
+  const meanRatioDisplay = dist.isAstronomical
+    ? `${meanRatio.toExponential(2)}× E[steps]`
+    : `${meanRatio.toFixed(2)}× E[steps]`;
+
+  return {
+    stopCode: meta.stopCode,
+    stopTitle: meta.stopTitle,
+    haltedEarly,
+    iterationsExecuted: executed,
+    iterationCap: cap,
+    iterationsSaved: saved,
+    budgetUsedPercent: Number(budgetUsedPercent.toFixed(2)),
+    budgetSavedPercent: Number(budgetSavedPercent.toFixed(2)),
+    totalCurveOps: totalOps || executed * 3,
+    elapsedMs: Number((run.elapsedMs || 0).toFixed(2)),
+    timeBudgetSeconds: run.maxSeconds ?? null,
+    ratePerSec: Number((run.ratePerSec || 0).toFixed(2)),
+    birthdayBound: birthdayProbabilityDisplay(executed * 3, run.order),
+    expectedMeanSteps: dist.isAstronomical ? '~4.26e38 (≈ 2^128.3)' : String(Math.round(dist.expectedMean)),
+    meanRatioDisplay,
+    inWorstCaseTail: !dist.isAstronomical && executed > dist.expectedMean,
+    branchAudit: {
+      counts: { dbl: bc.dbl || 0, addG: bc.addG || 0, addP: bc.addP || 0, inf: bc.inf || 0 },
+      dblPct: Number(dblPct.toFixed(2)),
+      addGPct: Number(addGPct.toFixed(2)),
+      addPPct: Number(addPPct.toFixed(2)),
+      maxSkewPct: Number(maxSkewPct.toFixed(2)),
+      status: branchStatus,
+    },
+    checkpoint: {
+      startA: run.startA,
+      startB: run.startB,
+      tortoise: run.tortoise || null,
+      hare: run.hare || null,
+    },
+    solution: run.status === 'collision'
+      ? { scalarDecimal: run.scalarDecimal, scalarHex: run.scalarHex, verified: Boolean(run.verified), congruence: run.congruence || null }
+      : null,
+    nextAction: meta.nextAction,
+  };
+}
+
+export function formatPostProcessingText(report, run) {
+  const lines = [
+    'SEEDLAB SCALAR SCANNER · POST-PROCESSING SUMMARY',
+    `stop_code: ${report.stopCode}`,
+    `stop_title: ${report.stopTitle}`,
+    `curve: ${run.curveLabel}`,
+    `target: ${run.targetLabel}`,
+    `seed_a0_b0: (${report.checkpoint.startA}, ${report.checkpoint.startB})`,
+    `iterations: ${report.iterationsExecuted.toLocaleString('en-US')} / ${report.iterationCap.toLocaleString('en-US')} (${report.budgetUsedPercent}% used; ${report.iterationsSaved.toLocaleString('en-US')} saved / ${report.budgetSavedPercent}%)`,
+    `halted_early: ${report.haltedEarly}`,
+    `curve_operations: ${report.totalCurveOps.toLocaleString('en-US')}`,
+    `elapsed: ${formatDuration(report.elapsedMs)} (${report.elapsedMs} ms)`,
+    `time_budget_seconds: ${report.timeBudgetSeconds ?? 'off'}`,
+    `throughput_iter_per_sec: ${report.ratePerSec}`,
+    `expected_avg_steps: ${report.expectedMeanSteps}`,
+    `ratio_vs_avg: ${report.meanRatioDisplay}`,
+    `birthday_bound_k2_over_2n: ${report.birthdayBound}`,
+    `branch_audit: S0(2R)=${report.branchAudit.dblPct}% S1(R+G)=${report.branchAudit.addGPct}% S2(R+P)=${report.branchAudit.addPPct}% inf=${report.branchAudit.counts.inf} [${report.branchAudit.status}]`,
+  ];
+  if (report.solution) {
+    lines.push(`verified_scalar_decimal: ${report.solution.scalarDecimal}`);
+    lines.push(`verified_scalar_hex: ${report.solution.scalarHex}`);
+    lines.push(`independent_check_dG_eq_P: ${report.solution.verified}`);
+  }
+  lines.push(`next_action: ${report.nextAction}`);
+  return lines.join('\n');
 }

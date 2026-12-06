@@ -6,13 +6,20 @@ import {
   DEFAULT_MAX_ITERATIONS,
   ITERATION_PRESETS,
   MAX_ALLOWED_ITERATIONS,
+  MAX_TIME_BUDGET_SECONDS,
   SECP256K1_ORDER,
   SNIPPET_FIXES,
+  TIME_BUDGET_PRESETS,
   TOY_CURVES,
   birthdayProbabilityDisplay,
+  buildPostProcessingReport,
   eip55Checksum,
+  evaluateBudgetStatus,
   formatCompactHex,
+  formatCountCompact,
   formatDuration,
+  formatLongEta,
+  formatPostProcessingText,
   getToyCurve,
   toyMul,
   validateRhoOptions,
@@ -35,6 +42,7 @@ const state = {
   toyCurveId: 'toy-15',
   toySecretInput: '12345',
   maxIterations: String(DEFAULT_MAX_ITERATIONS),
+  maxSeconds: '',
   startA: '1',
   startB: '0',
   advancedOpen: false,
@@ -188,13 +196,15 @@ function statusMeta(run) {
           : `Running Floyd’s Pollard’s Rho on ${run.curveLabel}…`,
       };
     case 'collision':
-      return { code: 'COLLISION', cls: 'lime', label: `Verified collision found at iteration ${run.iteration.toLocaleString('en-US')}.` };
+      return { code: 'COLLISION', cls: 'lime', label: `Halted early — verified collision at iteration ${run.iteration.toLocaleString('en-US')} (${Math.max(0, run.maxIterations - run.iteration).toLocaleString('en-US')} skipped).` };
     case 'degenerate':
-      return { code: 'DEGENERATE', cls: 'amber', label: `Degenerate collision at iteration ${run.iteration.toLocaleString('en-US')} (b_h ≡ b_t mod n).` };
+      return { code: 'DEGENERATE', cls: 'amber', label: `Halted early — degenerate collision at iteration ${run.iteration.toLocaleString('en-US')} (b_h ≡ b_t mod n).` };
     case 'timeout':
-      return { code: 'CAP REACHED', cls: 'amber', label: `Reached limit of ${run.maxIterations.toLocaleString('en-US')} iterations with no collision.` };
+      return { code: 'HARD STOP', cls: 'amber', label: `Hard stop reached at ${run.maxIterations.toLocaleString('en-US')} iterations — post-processing ready.` };
+    case 'time_limit':
+      return { code: 'TIME STOP', cls: 'amber', label: `Hard stop — ${run.maxSeconds}s time budget reached at iteration ${run.iteration.toLocaleString('en-US')} — post-processing ready.` };
     case 'stopped':
-      return { code: 'STOPPED', cls: 'amber', label: `Scan stopped at iteration ${run.iteration.toLocaleString('en-US')} of ${run.maxIterations.toLocaleString('en-US')}.` };
+      return { code: 'STOPPED', cls: 'amber', label: `Stopped at iteration ${run.iteration.toLocaleString('en-US')} of ${run.maxIterations.toLocaleString('en-US')} — post-processing ready.` };
     case 'error':
       return { code: 'ERROR', cls: 'red', label: run.message || 'Worker reported an error.' };
     default:
@@ -205,20 +215,66 @@ function statusMeta(run) {
 function progressPercent(run) {
   if (!run || !run.maxIterations) return 0;
   if (run.status === 'collision' || run.status === 'degenerate') return 100;
-  return Math.min(100, (run.iteration / run.maxIterations) * 100);
+  const iterPct = (run.iteration / run.maxIterations) * 100;
+  if (run.maxSeconds && run.maxSeconds > 0) {
+    const timePct = (currentElapsedMs() / (run.maxSeconds * 1000)) * 100;
+    return Math.min(100, Math.max(iterPct, timePct));
+  }
+  return Math.min(100, iterPct);
 }
 
-function etaLabel(run) {
+function configuredMaxIterations() {
+  const n = Number(String(state.maxIterations ?? '').replace(/[,\s_]/g, ''));
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_MAX_ITERATIONS;
+}
+
+function configuredMaxSeconds() {
+  const clean = String(state.maxSeconds ?? '').trim().replace(/[,\s_]/g, '');
+  if (!clean || clean === '0') return null;
+  const n = Number(clean);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+}
+
+function activeOrder() {
+  if (state.run?.order) return state.run.order;
+  return state.mode === 'toy' ? getToyCurve(state.toyCurveId).n : SECP256K1_ORDER;
+}
+
+function budgetSnapshot(run, effectiveRate = null, elapsedOverride = null) {
+  const order = run ? run.order : activeOrder();
+  const maxIterations = run ? run.maxIterations : configuredMaxIterations();
+  const maxSeconds = run ? (run.maxSeconds ?? null) : configuredMaxSeconds();
+  const iteration = run ? run.iteration : 0;
+  const elapsedMs = elapsedOverride !== null ? elapsedOverride : (run ? currentElapsedMs() : 0);
+  const ratePerSec = effectiveRate !== null ? effectiveRate : (run?.ratePerSec || 0);
+  return evaluateBudgetStatus({ iteration, maxIterations, elapsedMs, maxSeconds, ratePerSec, order });
+}
+
+function etaLabel(run, budget = null) {
   if (!run) return '—';
+  const info = budget || budgetSnapshot(run);
   if (run.status === 'running') {
-    if (!run.ratePerSec || run.ratePerSec <= 0 || run.iteration === 0) return 'measuring…';
-    const remaining = Math.max(0, run.maxIterations - run.iteration);
-    return `~${formatDuration((remaining / run.ratePerSec) * 1000)}`;
+    if (info.effectiveHardStopMs === null) return 'measuring…';
+    const tag = info.bindingHardStop === 'time_budget' ? ' (time)' : '';
+    return `~${formatLongEta(info.effectiveHardStopMs)}${tag}`;
   }
-  if (run.status === 'timeout') return '00:00.0 (complete)';
-  if (run.status === 'collision' || run.status === 'degenerate') return 'halted on collision';
-  if (run.status === 'stopped') return 'cancelled';
+  if (run.status === 'timeout') return '00:00.0 (iter cap)';
+  if (run.status === 'time_limit') return '00:00.0 (time cap)';
+  if (run.status === 'collision' || run.status === 'degenerate') return 'halted early';
+  if (run.status === 'stopped') return 'manual stop';
   return '—';
+}
+
+function avgCollisionEtaLabel(run, budget = null) {
+  const info = budget || budgetSnapshot(run);
+  if (info.distribution.isAstronomical) {
+    if (run && info.avgCollisionEtaMs !== null) return formatLongEta(info.avgCollisionEtaMs);
+    return '≈ 2¹²⁸·³ steps';
+  }
+  if (!run || info.avgCollisionEtaMs === null) {
+    return `${formatCountCompact(info.distribution.expectedMean)} iters`;
+  }
+  return `~${formatLongEta(info.avgCollisionEtaMs)}`;
 }
 
 function formatRate(rate) {
@@ -257,11 +313,15 @@ function statusBarMarkup() {
   const meta = statusMeta(run);
   const pct = progressPercent(run);
   const elapsed = formatDuration(currentElapsedMs());
+  const budget = budgetSnapshot(run);
+  const maxIter = run ? run.maxIterations : configuredMaxIterations();
+  const maxSec = run ? run.maxSeconds : configuredMaxSeconds();
   const iterText = run
-    ? `${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')}`
-    : `0 / ${Number(state.maxIterations.replace(/[,\s_]/g, '') || DEFAULT_MAX_ITERATIONS).toLocaleString('en-US')}`;
+    ? `${run.iteration.toLocaleString('en-US')} / ${maxIter.toLocaleString('en-US')}`
+    : `0 / ${maxIter.toLocaleString('en-US')}`;
   const curveSteps = run ? (run.iteration * 3).toLocaleString('en-US') : '0';
   const birthday = run ? birthdayProbabilityDisplay(run.iteration * 3, run.order) : '—';
+  const timeCapNote = maxSec ? ` · Time cap: ${formatDuration(maxSec * 1000)}` : '';
 
   return `<section class="status-bar" id="scan-status-bar" data-state="${esc(run?.status || 'idle')}" aria-live="polite">
     <div class="status-bar-top">
@@ -272,16 +332,164 @@ function statusBarMarkup() {
       <div class="status-bar-meta">
         <span>ELAPSED <strong id="sb-elapsed">${elapsed}</strong></span>
         <span>PROGRESS <strong id="sb-pct">${pct.toFixed(2)}%</strong></span>
-        <span>ETA TO CAP <strong id="sb-eta">${esc(etaLabel(run))}</strong></span>
-        ${isRunning() ? `<button class="button danger small" id="sb-stop" type="button" ${run.stopping ? 'disabled' : ''}>${run.stopping ? 'Stopping…' : 'Stop scan'}</button>` : ''}
+        <span title="Deterministic time remaining until the hard iteration cap or wall-clock time budget halts the walk.">HARD STOP ETA <strong id="sb-eta">${esc(etaLabel(run, budget))}</strong></span>
+        <span title="Statistical Rayleigh mean √(πn/2) / rate. Unreliable for individual runs due to heavy worst-case tail distributions.">AVG COLLISION ETA <strong id="sb-avg-eta">${esc(avgCollisionEtaLabel(run, budget))}</strong></span>
+        ${isRunning() ? `<button class="button danger small" id="sb-stop" type="button" ${run.stopping ? 'disabled' : ''}>${run.stopping ? 'Stopping…' : 'Stop → Post-process'}</button>` : ''}
       </div>
     </div>
-    <div class="progress-track" id="sb-track" role="progressbar" aria-label="Pollard's Rho iteration progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct.toFixed(2)}">
+    <div class="progress-track" id="sb-track" role="progressbar" aria-label="Pollard's Rho hard-stop budget progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct.toFixed(2)}">
       <div class="progress-fill" id="sb-fill" style="width:${pct.toFixed(3)}%"></div>
     </div>
     <div class="status-bar-foot">
-      <span id="sb-iters">Floyd iterations: ${iterText} (${curveSteps} curve steps)</span>
-      <span id="sb-rate">Rate: ${formatRate(run?.ratePerSec)} · Est. birthday bound k²/(2n): ${esc(birthday)}</span>
+      <span id="sb-iters">Floyd iterations: ${iterText} (${curveSteps} curve steps)${esc(timeCapNote)} · Checks: Rᵢ ?= R₂ᵢ every iter</span>
+      <span id="sb-rate">Rate: ${formatRate(run?.ratePerSec)} · Birthday bound k²/(2n): ${esc(birthday)}</span>
+    </div>
+  </section>`;
+}
+
+function stoppingStageState(run) {
+  if (!run) return ['idle', 'idle', 'idle', 'idle'];
+  if (run.status === 'running') return ['active', 'armed', 'pending', 'pending'];
+  if (run.status === 'collision') return ['done', 'done', 'done', 'done'];
+  if (run.status === 'degenerate') return ['done', 'done', 'warn', 'idle'];
+  if (run.status === 'timeout' || run.status === 'time_limit' || run.status === 'stopped') {
+    return ['done', 'warn', 'idle', 'idle'];
+  }
+  return ['warn', 'warn', 'warn', 'warn'];
+}
+
+function stoppingAndBudgetMarkup(run) {
+  const budget = budgetSnapshot(run);
+  const stages = stoppingStageState(run);
+  const saved = run ? Math.max(0, run.maxIterations - run.iteration) : configuredMaxIterations();
+  const savedPct = run && run.maxIterations > 0 ? (saved / run.maxIterations) * 100 : 100;
+  const haltedEarly = Boolean(run && (run.status === 'collision' || run.status === 'degenerate') && run.iteration < run.maxIterations);
+
+  let stopBadge = 'ARMED';
+  let stopBadgeCls = 'emerald';
+  let stopSummary = 'Every single Floyd iteration immediately compares Rᵢ ?= R₂ᵢ. On match, the worker breaks out immediately and computes d ≡ (aₜ − aₕ)·(bₕ − bₜ)⁻¹ mod n without burning the rest of the iteration cap.';
+  if (run?.status === 'running') {
+    stopBadge = 'WATCHING';
+    stopBadgeCls = 'cyan';
+    stopSummary = `Checked ${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} pairs (0 matches so far). Will halt on the exact iteration where Rᵢ = R₂ᵢ.`;
+  } else if (run?.status === 'collision') {
+    stopBadge = 'HALTED EARLY';
+    stopBadgeCls = 'lime';
+    stopSummary = haltedEarly
+      ? `Collision triggered immediate halt at iteration ${run.iteration.toLocaleString('en-US')} — skipped ${saved.toLocaleString('en-US')} iterations (${savedPct.toFixed(2)}% of budget saved) and went straight to modular inverse.`
+      : `Collision triggered at final iteration ${run.iteration.toLocaleString('en-US')} and proceeded directly to modular inverse.`;
+  } else if (run?.status === 'degenerate') {
+    stopBadge = 'DEGENERATE HALT';
+    stopBadgeCls = 'amber';
+    stopSummary = `Halted early at iteration ${run.iteration.toLocaleString('en-US')} (${saved.toLocaleString('en-US')} skipped), but Δb ≡ 0 (mod n) so no inverse exists. Randomize (a₀, b₀) and rerun.`;
+  } else if (run?.status === 'timeout') {
+    stopBadge = 'HARD STOP · ITER';
+    stopBadgeCls = 'amber';
+    stopSummary = `All ${run.maxIterations.toLocaleString('en-US')} iterations checked with no collision. Hard stop enforced automatically — transitioned to post-processing.`;
+  } else if (run?.status === 'time_limit') {
+    stopBadge = 'HARD STOP · TIME';
+    stopBadgeCls = 'amber';
+    stopSummary = `Wall-clock budget (${run.maxSeconds}s) reached at iteration ${run.iteration.toLocaleString('en-US')} (${saved.toLocaleString('en-US')} remaining skipped). Hard stop enforced — transitioned to post-processing.`;
+  } else if (run?.status === 'stopped') {
+    stopBadge = 'MANUAL STOP';
+    stopBadgeCls = 'amber';
+    stopSummary = `Operator stopped walk at iteration ${run.iteration.toLocaleString('en-US')} (${saved.toLocaleString('en-US')} skipped) and transitioned to post-processing.`;
+  }
+
+  const dist = budget.distribution;
+  const budgetBadgeCls = budget.advisoryLevel === 'within_budget' ? 'emerald' : 'amber';
+  const tailNote = dist.isAstronomical
+    ? `P50 ${formatCountCompact(dist.medianP50)} · P90 ${formatCountCompact(dist.tailP90)} (1.71×) · P99 ${formatCountCompact(dist.tailP99)} (2.42×)`
+    : `P50 ${formatCountCompact(dist.medianP50)} · P90 ${formatCountCompact(dist.tailP90)} (1.71×) · P99 ${formatCountCompact(dist.tailP99)} (2.42×) iters`;
+
+  const hardStopDetail = run?.maxSeconds || (!run && configuredMaxSeconds())
+    ? `${(run ? run.maxIterations : configuredMaxIterations()).toLocaleString('en-US')} iters or ${formatDuration((run ? run.maxSeconds : configuredMaxSeconds()) * 1000)}`
+    : `${(run ? run.maxIterations : configuredMaxIterations()).toLocaleString('en-US')} iters (no time cap)`;
+
+  return `<div class="monitors-grid">
+    <article class="monitor-card" id="stopping-monitor">
+      <div class="monitor-head">
+        <div>
+          <label>STOPPING CONDITION MONITOR</label>
+          <h4>Early-halt on collision &amp; direct modular inverse</h4>
+        </div>
+        <span class="mon-badge ${stopBadgeCls}" id="sm-badge">${esc(stopBadge)}</span>
+      </div>
+      <div class="stage-strip" aria-label="Collision stopping pipeline">
+        <span class="stage ${stages[0]}"><i>1</i>Rᵢ ?= R₂ᵢ every iter</span>
+        <span class="stage ${stages[1]}"><i>2</i>Halt early</span>
+        <span class="stage ${stages[2]}"><i>3</i>Mod inverse</span>
+        <span class="stage ${stages[3]}"><i>4</i>Verify d·G=P</span>
+      </div>
+      <p class="monitor-text" id="sm-summary">${esc(stopSummary)}</p>
+      <div class="monitor-kpis">
+        <span>Checks run <b id="sm-checks">${run ? run.iteration.toLocaleString('en-US') : '0'}</b></span>
+        <span>Remaining / saved <b id="sm-saved">${saved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)</b></span>
+      </div>
+    </article>
+    <article class="monitor-card" id="budget-monitor" data-level="${esc(budget.advisoryLevel)}">
+      <div class="monitor-head">
+        <div>
+          <label>BUDGET &amp; ETA MANAGEMENT</label>
+          <h4>Hard-stop cap vs. statistical average ETA</h4>
+        </div>
+        <span class="mon-badge ${budgetBadgeCls}" id="bm-badge">${esc(budget.advisoryBadge)}</span>
+      </div>
+      <div class="eta-compare">
+        <div>
+          <span>Deterministic hard stop</span>
+          <strong id="bm-hard-eta">${esc(run ? etaLabel(run, budget) : hardStopDetail)}</strong>
+          <small id="bm-hard-sub">${esc(hardStopDetail)}</small>
+        </div>
+        <div>
+          <span>Avg collision ETA (Rayleigh)</span>
+          <strong id="bm-avg-eta">${esc(avgCollisionEtaLabel(run, budget))}</strong>
+          <small id="bm-tail">${esc(tailNote)}</small>
+        </div>
+      </div>
+      <p class="monitor-text" id="bm-advisory">${esc(budget.advisoryText)}</p>
+    </article>
+  </div>`;
+}
+
+function postProcessingMarkup(run) {
+  if (!run || run.status === 'running') return '';
+  const report = run.postProcessing || buildPostProcessingReport(run);
+  const cp = report.checkpoint;
+  const tone = run.status === 'collision' ? 'lime' : run.status === 'error' ? 'red' : 'amber';
+  const timeUsedPct = report.timeBudgetSeconds
+    ? Math.min(100, (report.elapsedMs / (report.timeBudgetSeconds * 1000)) * 100)
+    : 0;
+  const branchLabel = report.branchAudit.status === 'balanced'
+    ? 'Balanced'
+    : report.branchAudit.status === 'skewed'
+      ? 'Skewed'
+      : 'Small sample';
+  return `<section class="postproc-panel" id="post-processing-panel" data-tone="${tone}">
+    <div class="postproc-head">
+      <div>
+        <label>AUTOMATIC POST-PROCESSING · ${esc(report.stopCode)}</label>
+        <h4>${esc(report.stopTitle)}</h4>
+      </div>
+      <div class="button-row">
+        <button class="button small" type="button" data-action="export-postproc">Export post-processing JSON</button>
+        <button class="button small ghost" type="button" data-action="copy-postproc">Copy summary</button>
+      </div>
+    </div>
+    <p class="postproc-detail">${esc(report.nextAction)}</p>
+    <div class="postproc-grid">
+      <div><span>Outcome / halt mode</span><strong>${report.haltedEarly ? 'Early halt (budget saved)' : 'Full hard-stop cap'}</strong></div>
+      <div><span>Iterations completed</span><strong>${report.iterationsExecuted.toLocaleString('en-US')} / ${report.iterationCap.toLocaleString('en-US')} (${report.budgetUsedPercent.toFixed(2)}%)</strong></div>
+      <div><span>Budget saved</span><strong>${report.iterationsSaved.toLocaleString('en-US')} iters (${report.budgetSavedPercent.toFixed(2)}%)</strong></div>
+      <div><span>Total curve ops</span><strong>${report.totalCurveOps.toLocaleString('en-US')} (${formatRate(report.ratePerSec * 3)})</strong></div>
+      <div><span>Birthday bound k²/(2n)</span><strong>${esc(report.birthdayBound)}</strong></div>
+      <div><span>vs. E[steps] √(πn/2)</span><strong>${esc(report.meanRatioDisplay)}${report.inWorstCaseTail ? ' · tail' : ''}</strong></div>
+      <div><span>Branch uniformity</span><strong>${branchLabel} (max Δ ${report.branchAudit.maxSkewPct.toFixed(2)}%)</strong></div>
+      <div><span>Time cap configured</span><strong>${report.timeBudgetSeconds ? `${report.timeBudgetSeconds}s (${timeUsedPct.toFixed(1)}% used)` : 'None (iter cap only)'}</strong></div>
+    </div>
+    <div class="postproc-checkpoint">
+      <span>Final checkpoint · <code>Rᵢ.x = ${esc(formatCompactHex(cp.tortoise?.xHex || '—', 12, 8))}</code> · <code>R₂ᵢ.x = ${esc(formatCompactHex(cp.hare?.xHex || '—', 12, 8))}</code> · seed <code>(${esc(cp.startA)}, ${esc(cp.startB)})</code></span>
+      <span>S₀ ${report.branchAudit.dblPct.toFixed(1)}% · S₁ ${report.branchAudit.addGPct.toFixed(1)}% · S₂ ${report.branchAudit.addPPct.toFixed(1)}% · ∞ ${report.branchAudit.counts.inf}</span>
     </div>
   </section>`;
 }
@@ -330,11 +538,12 @@ function walkerTelemetryMarkup(run) {
 
 function outcomeMarkup(run) {
   if (!run) {
-    return `<div class="empty">
+    return `${stoppingAndBudgetMarkup(null)}
+    <div class="empty">
       <div>
         <div class="empty-icon">ρ</div>
         <h3>Ready to run Floyd’s Pollard’s Rho</h3>
-        <p>Paste an Ethereum address and its secp256k1 public key on the left (or switch to <strong>Toy curve demo</strong> to watch a real collision solve in milliseconds), then click <strong>Start Pollard’s Rho scan</strong>.</p>
+        <p>Paste an Ethereum address and its secp256k1 public key on the left (or switch to <strong>Toy curve demo</strong> to watch a real collision halt early and solve in milliseconds), then click <strong>Start Pollard’s Rho scan</strong>.</p>
       </div>
     </div>`;
   }
@@ -344,18 +553,19 @@ function outcomeMarkup(run) {
     bannerHtml = `<div class="outcome-banner">
       <div>
         <label>ACTIVE WEB WORKER · ${esc(run.curveLabel.toUpperCase())}</label>
-        <strong>${run.stopping ? 'Stopping after current chunk…' : 'Walking tortoise & hare…'}</strong>
-        <p>Target: <code>${esc(run.targetLabel)}</code> · Maintaining invariant <code>R = a·G + b·P</code>.</p>
+        <strong>${run.stopping ? 'Stopping after current chunk → post-processing…' : 'Walking tortoise & hare (auto-halt on Rᵢ = R₂ᵢ)…'}</strong>
+        <p>Target: <code>${esc(run.targetLabel)}</code> · Maintaining invariant <code>R = a·G + b·P</code> · Hard stop enforced at ${run.maxIterations.toLocaleString('en-US')} iters${run.maxSeconds ? ` or ${run.maxSeconds}s` : ''}.</p>
       </div>
       <span class="panel-tag">RUNNING</span>
     </div>`;
   } else if (run.status === 'collision') {
     const c = run.congruence;
+    const saved = Math.max(0, run.maxIterations - run.iteration);
     bannerHtml = `<div class="outcome-banner collision">
       <div>
-        <label>VERIFIED COLLISION · d × G = P</label>
-        <strong>Discrete log solved at iteration ${run.iteration.toLocaleString('en-US')}</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} · ${formatRate(run.ratePerSec)} · Independently re-verified by scalar multiplication.</p>
+        <label>VERIFIED COLLISION · EARLY HALT → d × G = P</label>
+        <strong>Discrete log solved at iteration ${run.iteration.toLocaleString('en-US')} of ${run.maxIterations.toLocaleString('en-US')}</strong>
+        <p>Halted immediately without burning remaining ${saved.toLocaleString('en-US')} iterations · Elapsed ${formatDuration(run.elapsedMs)} · ${formatRate(run.ratePerSec)}.</p>
       </div>
       <button class="button small" type="button" data-action="export-current">Export JSON</button>
     </div>
@@ -370,8 +580,8 @@ function outcomeMarkup(run) {
   } else if (run.status === 'degenerate') {
     bannerHtml = `<div class="outcome-banner degenerate">
       <div>
-        <label>DEGENERATE COLLISION · NOT INVERTIBLE</label>
-        <strong>Tortoise &amp; hare met with bₕ ≡ bₜ (mod n)</strong>
+        <label>DEGENERATE COLLISION · EARLY HALT · NOT INVERTIBLE</label>
+        <strong>Tortoise &amp; hare met at iteration ${run.iteration.toLocaleString('en-US')} with bₕ ≡ bₜ (mod n)</strong>
         <p>${esc(run.reason)}</p>
       </div>
       <button class="button small" type="button" data-action="randomize-seed">Randomize (a₀, b₀)</button>
@@ -379,18 +589,27 @@ function outcomeMarkup(run) {
   } else if (run.status === 'timeout') {
     bannerHtml = `<div class="outcome-banner timeout">
       <div>
-        <label>ITERATION CAP REACHED · NO COLLISION</label>
-        <strong>No collision found in ${run.maxIterations.toLocaleString('en-US')} iterations</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. ${run.mode === 'secp256k1' ? `On secp256k1 (n ≈ 2²⁵⁶), expected work is √(πn/2) ≈ 2¹²⁸·³ steps regardless of key size, so birthday probability for this run is ≈ ${esc(birthdayProbabilityDisplay(run.iteration * 3, run.order))}. No placeholder key is returned.` : 'Increase the iteration cap or change the starting seed (a₀, b₀) and run again.'}</p>
+        <label>HARD STOP · ITERATION CAP REACHED · POST-PROCESSING READY</label>
+        <strong>Stopped at ${run.maxIterations.toLocaleString('en-US')} iterations with no collision</strong>
+        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. ${run.mode === 'secp256k1' ? `On secp256k1 (n ≈ 2²⁵⁶), expected work is √(πn/2) ≈ 2¹²⁸·³ steps, so the hard stop enforces bounded execution instead of chasing an unreachable average ETA (birthday bound ≈ ${esc(birthdayProbabilityDisplay(run.iteration * 3, run.order))}).` : 'Hard stop enforced as configured. Review post-processing below or increase the cap / change seed (a₀, b₀).'}</p>
+      </div>
+      <button class="button small" type="button" data-action="export-current">Export JSON</button>
+    </div>`;
+  } else if (run.status === 'time_limit') {
+    bannerHtml = `<div class="outcome-banner timeout">
+      <div>
+        <label>HARD STOP · WALL-CLOCK TIME BUDGET REACHED · POST-PROCESSING READY</label>
+        <strong>Stopped at ${run.maxSeconds}s (${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} iterations)</strong>
+        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. Time budget enforced automatically regardless of progress and transitioned to post-processing.</p>
       </div>
       <button class="button small" type="button" data-action="export-current">Export JSON</button>
     </div>`;
   } else if (run.status === 'stopped') {
     bannerHtml = `<div class="outcome-banner stopped">
       <div>
-        <label>SCAN CANCELLED BY USER</label>
+        <label>MANUAL STOP · TRANSITIONED TO POST-PROCESSING</label>
         <strong>Stopped at ${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} iterations</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. No collision was encountered before cancellation.</p>
+        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. Partial walk checkpoint and diagnostics were finalized below.</p>
       </div>
       <button class="button small" type="button" data-action="export-current">Export JSON</button>
     </div>`;
@@ -404,9 +623,9 @@ function outcomeMarkup(run) {
     </div>`;
   }
 
-  return `${bannerHtml}${walkerTelemetryMarkup(run)}
+  return `${bannerHtml}${stoppingAndBudgetMarkup(run)}${postProcessingMarkup(run)}${walkerTelemetryMarkup(run)}
     <div class="formula-note">
-      <strong>Step invariant:</strong> At each iteration, tortoise takes 1 step and hare takes 2 steps using <code>f(R, a, b)</code> partitioned on affine <code>x mod 3</code>: <code>0 → (2R, 2a, 2b)</code>, <code>1 → (R+G, a+1, b)</code>, <code>2 → (R+P, a, b+1)</code>, and <code>∞ → (G, a+1, b)</code> (mod <code>n</code>). On collision <code>Rᵢ = R₂ᵢ</code> with <code>bₕ ≠ bₜ</code>, <code>d = (aₜ − aₕ)·(bₕ − bₜ)⁻¹ mod n</code> and is checked via <code>d·G = P</code>.
+      <strong>Step invariant &amp; stopping rule:</strong> Each iteration advances tortoise 1 step and hare 2 steps via <code>f(R, a, b)</code> partitioned on affine <code>x mod 3</code> (<code>0→2R</code>, <code>1→R+G</code>, <code>2→R+P</code>, <code>∞→G</code> mod <code>n</code>). Immediately checks <code>Rᵢ = R₂ᵢ</code> on every iteration: on match with <code>bₕ ≠ bₜ</code>, exits the loop immediately, computes <code>d = (aₜ − aₕ)·(bₕ − bₜ)⁻¹ mod n</code>, and verifies <code>d·G = P</code>. Otherwise halts strictly at the iteration cap or wall-clock time budget.
     </div>`;
 }
 
@@ -467,11 +686,24 @@ function scannerTabMarkup(validation) {
         ${targetFields}
         ${validationMarkup(validation)}
         <div class="field">
-          <label for="max-iterations">Max iterations (cap: ${MAX_ALLOWED_ITERATIONS.toLocaleString('en-US')})</label>
+          <label for="max-iterations">Hard-stop iteration cap (default: ${DEFAULT_MAX_ITERATIONS.toLocaleString('en-US')} · max: ${MAX_ALLOWED_ITERATIONS.toLocaleString('en-US')})</label>
           <input id="max-iterations" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.maxIterations)}" ${busy ? 'disabled' : ''}>
           <div class="preset-row">
             ${ITERATION_PRESETS.map((preset) => `<button class="preset-pill ${numericIter === preset ? 'active' : ''}" type="button" data-preset="${preset}" ${busy ? 'disabled' : ''}>${preset >= 1_000_000 ? `${preset / 1_000_000}M` : `${preset / 1_000}K`}</button>`).join('')}
           </div>
+          <small>Always enforced as a hard stop regardless of progress; early collisions halt immediately before reaching this cap.</small>
+        </div>
+        <div class="field">
+          <label for="max-seconds">Optional time budget — seconds (max: ${MAX_TIME_BUDGET_SECONDS.toLocaleString('en-US')}s)</label>
+          <input id="max-seconds" type="text" inputmode="numeric" spellcheck="false" placeholder="Off (iteration cap only)" value="${esc(state.maxSeconds)}" ${busy ? 'disabled' : ''}>
+          <div class="preset-row">
+            ${TIME_BUDGET_PRESETS.map(({ seconds, label }) => {
+              const curSec = configuredMaxSeconds();
+              const active = seconds === 0 ? curSec === null : curSec === seconds;
+              return `<button class="preset-pill ${active ? 'active' : ''}" type="button" data-time-preset="${seconds === 0 ? '' : seconds}" ${busy ? 'disabled' : ''}>${esc(label)}</button>`;
+            }).join('')}
+          </div>
+          <small>Whichever limit arrives first (iteration cap or wall-clock time) stops the worker and generates the post-processing report.</small>
         </div>
         <details class="advanced" id="advanced-seed" ${state.advancedOpen ? 'open' : ''}>
           <summary>Starting walk seed (a₀, b₀) · R₀ = a₀·G + b₀·P</summary>
@@ -581,18 +813,24 @@ function resultsTabMarkup() {
     <div class="panel-body">
       ${state.history.length ? `<div class="table-wrap">
         <table>
-          <thead><tr><th>#</th><th>Curve</th><th>Target</th><th>Outcome</th><th>Iterations</th><th>Elapsed</th><th>Rate</th><th>Verified scalar d</th></tr></thead>
+          <thead><tr><th>#</th><th>Curve</th><th>Target</th><th>Outcome</th><th>Stop reason</th><th>Iterations</th><th>Budget saved</th><th>Elapsed</th><th>Rate</th><th>Verified scalar d</th></tr></thead>
           <tbody>
-            ${state.history.map((item, idx) => `<tr>
+            ${state.history.map((item, idx) => {
+              const saved = item.iterationsSaved ?? Math.max(0, item.maxIterations - item.iteration);
+              const savedPct = item.maxIterations > 0 ? (saved / item.maxIterations) * 100 : 0;
+              return `<tr>
               <td>${state.history.length - idx}</td>
               <td><code>${esc(item.curveLabel)}</code></td>
               <td><code title="${esc(item.targetLabel)}">${esc(formatCompactHex(item.targetLabel, 12, 8))}</code></td>
-              <td><span class="pill ${esc(item.status)}">${esc(item.status.toUpperCase())}</span></td>
+              <td><span class="pill ${esc(item.status)}">${esc(item.status === 'time_limit' ? 'TIME STOP' : item.status === 'timeout' ? 'HARD STOP' : item.status.toUpperCase())}</span></td>
+              <td><code>${esc(item.stopReason || item.postProcessing?.stopCode || '—')}</code></td>
               <td class="mono">${item.iteration.toLocaleString('en-US')} / ${item.maxIterations.toLocaleString('en-US')}</td>
+              <td class="mono">${saved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)</td>
               <td class="mono">${formatDuration(item.elapsedMs)}</td>
               <td class="mono">${formatRate(item.ratePerSec)}</td>
               <td>${item.status === 'collision' ? `<code>${esc(item.scalarDecimal)}</code>` : '—'}</td>
-            </tr>`).join('')}
+            </tr>`;
+            }).join('')}
           </tbody>
         </table>
       </div>` : `<div class="empty"><div><div class="empty-icon">✓</div><h3>No completed runs yet</h3><p>Finished, stopped, or collided Pollard’s Rho runs from this browser session will be recorded here.</p></div></div>`}
@@ -662,6 +900,34 @@ function updateValidationDom() {
   }
 }
 
+function updateIdleBudgetDom() {
+  if (state.run) return;
+  const maxIter = configuredMaxIterations();
+  const maxSec = configuredMaxSeconds();
+  const budget = budgetSnapshot(null);
+  const setText = (id, text) => {
+    const el = document.querySelector(`#${id}`);
+    if (el) el.textContent = text;
+  };
+  const timeCapNote = maxSec ? ` · Time cap: ${formatDuration(maxSec * 1000)}` : '';
+  const hardStopDetail = maxSec
+    ? `${maxIter.toLocaleString('en-US')} iters or ${formatDuration(maxSec * 1000)}`
+    : `${maxIter.toLocaleString('en-US')} iters (no time cap)`;
+  setText('sb-iters', `Floyd iterations: 0 / ${maxIter.toLocaleString('en-US')} (0 curve steps)${timeCapNote} · Checks: Rᵢ ?= R₂ᵢ every iter`);
+  setText('m-iters-sub', `of ${maxIter.toLocaleString('en-US')} (0.00%)`);
+  setText('sm-saved', `${maxIter.toLocaleString('en-US')} (100.0%)`);
+  setText('bm-hard-eta', hardStopDetail);
+  setText('bm-hard-sub', hardStopDetail);
+  setText('bm-advisory', budget.advisoryText);
+  const bmBadge = document.querySelector('#bm-badge');
+  if (bmBadge) {
+    bmBadge.className = `mon-badge ${budget.advisoryLevel === 'within_budget' ? 'emerald' : 'amber'}`;
+    bmBadge.textContent = budget.advisoryBadge;
+  }
+  const bmCard = document.querySelector('#budget-monitor');
+  if (bmCard) bmCard.dataset.level = budget.advisoryLevel;
+}
+
 function updateLiveScanDom() {
   const run = state.run;
   if (!run) return;
@@ -672,6 +938,10 @@ function updateLiveScanDom() {
   const effectiveRate = run.status === 'running' && elapsed > 0 && run.iteration > 0
     ? (run.iteration * 1000) / elapsed
     : run.ratePerSec;
+  const budget = budgetSnapshot(run, effectiveRate, elapsed);
+  const saved = Math.max(0, run.maxIterations - run.iteration);
+  const savedPct = run.maxIterations > 0 ? (saved / run.maxIterations) * 100 : 0;
+  const timeCapNote = run.maxSeconds ? ` · Time cap: ${formatDuration(run.maxSeconds * 1000)}` : '';
 
   const setText = (id, text) => {
     const el = document.querySelector(`#${id}`);
@@ -684,11 +954,30 @@ function updateLiveScanDom() {
   setText('m-rate', formatRate(effectiveRate));
   setText('m-rate-sub', effectiveRate ? `${formatRate(effectiveRate * 3)} curve ops` : 'Measured live');
 
+  const hardEta = etaLabel(run, budget);
+  const avgEta = avgCollisionEtaLabel(run, budget);
   setText('sb-elapsed', elapsedStr);
   setText('sb-pct', pctStr);
-  setText('sb-eta', etaLabel({ ...run, ratePerSec: effectiveRate }));
-  setText('sb-iters', `Floyd iterations: ${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} (${(run.iteration * 3).toLocaleString('en-US')} curve steps)`);
-  setText('sb-rate', `Rate: ${formatRate(effectiveRate)} · Est. birthday bound k²/(2n): ${birthdayProbabilityDisplay(run.iteration * 3, run.order)}`);
+  setText('sb-eta', hardEta);
+  setText('sb-avg-eta', avgEta);
+  setText('sb-iters', `Floyd iterations: ${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} (${(run.iteration * 3).toLocaleString('en-US')} curve steps)${timeCapNote} · Checks: Rᵢ ?= R₂ᵢ every iter`);
+  setText('sb-rate', `Rate: ${formatRate(effectiveRate)} · Birthday bound k²/(2n): ${birthdayProbabilityDisplay(run.iteration * 3, run.order)}`);
+
+  setText('sm-checks', run.iteration.toLocaleString('en-US'));
+  setText('sm-saved', `${saved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)`);
+  if (run.status === 'running') {
+    setText('sm-summary', `Checked ${run.iteration.toLocaleString('en-US')} / ${run.maxIterations.toLocaleString('en-US')} pairs (0 matches so far). Will halt on the exact iteration where Rᵢ = R₂ᵢ.`);
+  }
+  setText('bm-hard-eta', hardEta);
+  setText('bm-avg-eta', avgEta);
+  setText('bm-advisory', budget.advisoryText);
+  const bmBadge = document.querySelector('#bm-badge');
+  if (bmBadge) {
+    bmBadge.className = `mon-badge ${budget.advisoryLevel === 'within_budget' ? 'emerald' : 'amber'}`;
+    bmBadge.textContent = budget.advisoryBadge;
+  }
+  const bmCard = document.querySelector('#budget-monitor');
+  if (bmCard) bmCard.dataset.level = budget.advisoryLevel;
 
   const fill = document.querySelector('#sb-fill');
   if (fill) fill.style.width = `${pct.toFixed(3)}%`;
@@ -729,6 +1018,8 @@ function updateLiveScanDom() {
 }
 
 function recordHistory(run) {
+  const report = run.postProcessing || buildPostProcessingReport(run);
+  run.postProcessing = report;
   const entry = {
     id: run.id,
     finishedAt: new Date().toISOString(),
@@ -740,8 +1031,12 @@ function recordHistory(run) {
     startA: run.startA,
     startB: run.startB,
     status: run.status,
+    stopReason: run.stopReason || report.stopCode,
+    haltedEarly: Boolean(report.haltedEarly),
     iteration: run.iteration,
     maxIterations: run.maxIterations,
+    maxSeconds: run.maxSeconds ?? null,
+    iterationsSaved: report.iterationsSaved,
     elapsedMs: Number(run.elapsedMs.toFixed(2)),
     ratePerSec: Number((run.ratePerSec || 0).toFixed(2)),
     branchCounts: run.branchCounts,
@@ -750,6 +1045,7 @@ function recordHistory(run) {
     verified: Boolean(run.verified),
     congruence: run.congruence || null,
     reason: run.reason || run.message || null,
+    postProcessing: report,
   };
   state.history = [entry, ...state.history].slice(0, 50);
 }
@@ -806,6 +1102,7 @@ function startScan() {
   try {
     options = validateRhoOptions({
       maxIterations: state.maxIterations,
+      maxSeconds: state.maxSeconds,
       startA: state.startA,
       startB: state.startB,
       order,
@@ -836,12 +1133,17 @@ function startScan() {
         startB: options.startB.toString(),
         iteration: 0,
         maxIterations: options.maxIterations,
+        maxSeconds: options.maxSeconds,
+        iterationsSaved: options.maxIterations,
+        haltedEarly: false,
+        stopReason: null,
         elapsedMs: 0,
         ratePerSec: 0,
         startedPerf,
         branchCounts: { dbl: 0, addG: 0, addP: 0, inf: 0 },
         tortoise: null,
         hare: null,
+        postProcessing: null,
       }
     : {
         id: runId,
@@ -857,12 +1159,17 @@ function startScan() {
         startB: options.startB.toString(),
         iteration: 0,
         maxIterations: options.maxIterations,
+        maxSeconds: options.maxSeconds,
+        iterationsSaved: options.maxIterations,
+        haltedEarly: false,
+        stopReason: null,
         elapsedMs: 0,
         ratePerSec: 0,
         startedPerf,
         branchCounts: { dbl: 0, addG: 0, addP: 0, inf: 0 },
         tortoise: null,
         hare: null,
+        postProcessing: null,
       };
 
   state.run = run;
@@ -882,6 +1189,7 @@ function startScan() {
       state.run.iteration = data.iteration ?? state.run.iteration;
       state.run.elapsedMs = data.elapsedMs ?? currentElapsedMs();
       state.run.ratePerSec = data.ratePerSec ?? state.run.ratePerSec;
+      state.run.iterationsSaved = data.iterationsSaved ?? Math.max(0, state.run.maxIterations - state.run.iteration);
       if (data.branchCounts) state.run.branchCounts = data.branchCounts;
       if (data.tortoise) state.run.tortoise = data.tortoise;
       if (data.hare) state.run.hare = data.hare;
@@ -894,12 +1202,15 @@ function startScan() {
       terminateWorker();
       state.run.status = data.type;
       state.run.stopping = false;
+      state.run.haltedEarly = Boolean(data.haltedEarly);
+      state.run.stopReason = data.stopReason || null;
       state.run.scalarDecimal = data.scalarDecimal || null;
       state.run.scalarHex = data.scalarHex || null;
       state.run.verified = Boolean(data.verified);
       state.run.congruence = data.congruence || null;
       state.run.reason = data.reason || '';
       state.run.message = data.message || '';
+      state.run.postProcessing = buildPostProcessingReport(state.run);
       recordHistory(state.run);
       render();
     };
@@ -909,8 +1220,10 @@ function startScan() {
       terminateWorker();
       state.run.status = 'error';
       state.run.stopping = false;
+      state.run.stopReason = 'WORKER_ERROR';
       state.run.elapsedMs = currentElapsedMs();
       state.run.message = event?.message || 'Web Worker crashed unexpectedly.';
+      state.run.postProcessing = buildPostProcessingReport(state.run);
       recordHistory(state.run);
       render();
     };
@@ -923,6 +1236,7 @@ function startScan() {
         curveId: validation.curve.id,
         secretScalar: validation.secret.toString(),
         maxIterations: options.maxIterations,
+        maxSeconds: options.maxSeconds,
         startA: options.startA.toString(),
         startB: options.startB.toString(),
       });
@@ -933,6 +1247,7 @@ function startScan() {
         mode: 'secp256k1',
         publicKeyHex: validation.checked.publicKey.uncompressedHex,
         maxIterations: options.maxIterations,
+        maxSeconds: options.maxSeconds,
         startA: options.startA.toString(),
         startB: options.startB.toString(),
       });
@@ -940,7 +1255,10 @@ function startScan() {
   } catch (error) {
     terminateWorker();
     state.run.status = 'error';
+    state.run.stopReason = 'WORKER_ERROR';
     state.run.message = error?.message ?? String(error);
+    state.run.postProcessing = buildPostProcessingReport(state.run);
+    recordHistory(state.run);
     render();
   }
 }
@@ -961,6 +1279,7 @@ function resetWorkspace() {
     state.publicKeyInput = '';
   }
   state.maxIterations = String(DEFAULT_MAX_ITERATIONS);
+  state.maxSeconds = '';
   state.startA = '1';
   state.startB = '0';
   render();
@@ -987,6 +1306,16 @@ app?.addEventListener('input', (event) => {
     document.querySelectorAll('[data-preset]').forEach((btn) => {
       btn.classList.toggle('active', Number(btn.dataset.preset) === cleaned);
     });
+    updateIdleBudgetDom();
+  } else if (target.id === 'max-seconds') {
+    state.maxSeconds = target.value;
+    state.formError = '';
+    const curSec = configuredMaxSeconds();
+    document.querySelectorAll('[data-time-preset]').forEach((btn) => {
+      const val = btn.dataset.timePreset === '' ? null : Number(btn.dataset.timePreset);
+      btn.classList.toggle('active', val === curSec);
+    });
+    updateIdleBudgetDom();
   } else if (target.id === 'start-a') {
     state.startA = target.value;
     state.formError = '';
@@ -1048,6 +1377,14 @@ app?.addEventListener('click', (event) => {
     return;
   }
 
+  const timePresetBtn = event.target.closest('[data-time-preset]');
+  if (timePresetBtn && !isRunning()) {
+    state.maxSeconds = String(timePresetBtn.dataset.timePreset ?? '');
+    state.formError = '';
+    render();
+    return;
+  }
+
   const copyBtn = event.target.closest('[data-copy]');
   if (copyBtn) {
     copyText(copyBtn.dataset.copy);
@@ -1097,7 +1434,14 @@ app?.addEventListener('click', (event) => {
     render();
   } else if (action === 'export-current' && state.run) {
     const { startedPerf, stopping, order, ...rest } = state.run;
-    downloadJson(`pollard-rho-run-${state.run.id}.json`, { ...rest, order: order.toString() });
+    const report = state.run.postProcessing || (state.run.status !== 'running' ? buildPostProcessingReport(state.run) : null);
+    downloadJson(`pollard-rho-run-${state.run.id}.json`, { ...rest, order: order.toString(), postProcessing: report });
+  } else if (action === 'export-postproc' && state.run && state.run.status !== 'running') {
+    const report = state.run.postProcessing || buildPostProcessingReport(state.run);
+    downloadJson(`pollard-rho-postproc-${state.run.id}.json`, report);
+  } else if (action === 'copy-postproc' && state.run && state.run.status !== 'running') {
+    const report = state.run.postProcessing || buildPostProcessingReport(state.run);
+    copyText(formatPostProcessingText(report, state.run));
   } else if (action === 'export-history' && state.history.length) {
     downloadJson('pollard-rho-session-history.json', { exportedAt: new Date().toISOString(), runs: state.history });
   } else if (action === 'clear-history') {

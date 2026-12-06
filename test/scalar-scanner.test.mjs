@@ -7,10 +7,17 @@ import { normalizeZ } from '@noble/curves/abstract/curve.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { scalarScannerSectionMarkup } from '../src/scalar-scanner/section.js';
 import {
+  MAX_TIME_BUDGET_SECONDS,
   SECP256K1_ORDER,
   TOY_CURVES,
   birthdayProbabilityDisplay,
+  buildPostProcessingReport,
+  estimateCollisionDistribution,
+  evaluateBudgetStatus,
+  formatCountCompact,
   formatDuration,
+  formatLongEta,
+  formatPostProcessingText,
   formatPrivateKeyHex,
   initSecpPoint,
   modInverse,
@@ -107,16 +114,124 @@ test('validates Ethereum addresses and uncompressed/compressed secp256k1 public 
   assert.equal(badPoint.valid, false);
 });
 
-test('validates rho options and rejects out-of-range iterations or zero seed pair', () => {
+test('validates rho options including optional maxSeconds and rejects out-of-range values', () => {
   const valid = validateRhoOptions({ maxIterations: '2,000,000', startA: '1', startB: '0' });
   assert.equal(valid.maxIterations, 2_000_000);
+  assert.equal(valid.maxSeconds, null);
   assert.equal(valid.startA, 1n);
   assert.equal(valid.startB, 0n);
 
+  assert.equal(validateRhoOptions({ maxIterations: '5000', maxSeconds: '' }).maxSeconds, null);
+  assert.equal(validateRhoOptions({ maxIterations: '5000', maxSeconds: '0' }).maxSeconds, null);
+  assert.equal(validateRhoOptions({ maxIterations: '5000', maxSeconds: '300' }).maxSeconds, 300);
+  assert.equal(validateRhoOptions({ maxIterations: '5000', maxSeconds: String(MAX_TIME_BUDGET_SECONDS) }).maxSeconds, MAX_TIME_BUDGET_SECONDS);
+
   assert.throws(() => validateRhoOptions({ maxIterations: '0' }));
   assert.throws(() => validateRhoOptions({ maxIterations: '999999999' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '100', maxSeconds: '-5' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '100', maxSeconds: '12.5' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '100', maxSeconds: String(MAX_TIME_BUDGET_SECONDS + 1) }));
   assert.throws(() => validateRhoOptions({ maxIterations: '10', startA: '0', startB: '0' }));
   assert.throws(() => validateRhoOptions({ maxIterations: '10', startA: SECP256K1_ORDER.toString(), startB: '1' }));
+});
+
+test('estimateCollisionDistribution and evaluateBudgetStatus distinguish hard-stop cap from Rayleigh avg & tails', () => {
+  const toyDist = estimateCollisionDistribution(17107n);
+  assert.equal(toyDist.isAstronomical, false);
+  assert.ok(toyDist.medianP50 < toyDist.expectedMean);
+  assert.ok(toyDist.expectedMean < toyDist.tailP90);
+  assert.ok(toyDist.tailP90 < toyDist.tailP99);
+  assert.ok(Math.abs(toyDist.tailP90 / toyDist.expectedMean - 1.71) < 0.05);
+  assert.ok(Math.abs(toyDist.tailP99 / toyDist.expectedMean - 2.42) < 0.05);
+
+  const secpDist = estimateCollisionDistribution(SECP256K1_ORDER);
+  assert.equal(secpDist.isAstronomical, true);
+
+  const within = evaluateBudgetStatus({ iteration: 10, maxIterations: 10_000, ratePerSec: 1000, order: 17107n });
+  assert.equal(within.advisoryLevel, 'within_budget');
+  assert.equal(within.bindingHardStop, 'iteration_cap');
+
+  const tail = evaluateBudgetStatus({ iteration: 400, maxIterations: 10_000, ratePerSec: 1000, order: 17107n });
+  assert.equal(tail.advisoryLevel, 'tail');
+  assert.equal(tail.inWorstCaseTail, true);
+  assert.match(tail.advisoryBadge, /^TAIL · /);
+
+  const secpHard = evaluateBudgetStatus({
+    iteration: 1000,
+    maxIterations: 2_000_000,
+    elapsedMs: 100,
+    maxSeconds: 30,
+    ratePerSec: 10_000,
+    order: SECP256K1_ORDER,
+  });
+  assert.equal(secpHard.advisoryLevel, 'hard_stop');
+  assert.equal(secpHard.advisoryBadge, 'HARD STOP ENFORCED');
+  assert.equal(secpHard.bindingHardStop, 'time_budget');
+  assert.ok(secpHard.effectiveHardStopMs <= 30_000);
+  assert.match(formatLongEta(secpHard.avgCollisionEtaMs), /universe age/);
+  assert.match(formatCountCompact(secpDist.expectedMean), /^~4\.26e\+38$/);
+
+  const toyCapped = evaluateBudgetStatus({ iteration: 0, maxIterations: 50, ratePerSec: 100, order: 17107n });
+  assert.equal(toyCapped.advisoryLevel, 'hard_stop');
+});
+
+test('buildPostProcessingReport and formatPostProcessingText summarize early halt, hard stops, and branch audit', () => {
+  const earlyRun = {
+    status: 'collision',
+    mode: 'toy',
+    curveLabel: '15-bit · n = 17,107',
+    targetLabel: 'P=(10, 20)',
+    order: 17107n,
+    startA: '1',
+    startB: '0',
+    iteration: 120,
+    maxIterations: 2_000_000,
+    maxSeconds: 60,
+    elapsedMs: 14.5,
+    ratePerSec: 8275,
+    branchCounts: { dbl: 120, addG: 118, addP: 122, inf: 0 },
+    scalarDecimal: '12345',
+    scalarHex: '0x3039',
+    verified: true,
+    tortoise: { xHex: '0x01' },
+    hare: { xHex: '0x01' },
+  };
+  const earlyReport = buildPostProcessingReport(earlyRun);
+  assert.equal(earlyReport.stopCode, 'EARLY_COLLISION');
+  assert.equal(earlyReport.haltedEarly, true);
+  assert.equal(earlyReport.iterationsSaved, 2_000_000 - 120);
+  assert.equal(earlyReport.branchAudit.status, 'balanced');
+  assert.equal(earlyReport.solution.verified, true);
+  const text = formatPostProcessingText(earlyReport, earlyRun);
+  assert.match(text, /stop_code: EARLY_COLLISION/);
+  assert.match(text, /halted_early: true/);
+  assert.match(text, /verified_scalar_decimal: 12345/);
+
+  const timeoutReport = buildPostProcessingReport({
+    ...earlyRun,
+    status: 'timeout',
+    mode: 'secp256k1',
+    order: SECP256K1_ORDER,
+    iteration: 2_000_000,
+    scalarDecimal: null,
+    verified: false,
+  });
+  assert.equal(timeoutReport.stopCode, 'HARD_STOP_ITERATIONS');
+  assert.equal(timeoutReport.haltedEarly, false);
+  assert.equal(timeoutReport.iterationsSaved, 0);
+  assert.equal(timeoutReport.solution, null);
+
+  const timeReport = buildPostProcessingReport({
+    ...earlyRun,
+    status: 'time_limit',
+    iteration: 45_000,
+    maxSeconds: 5,
+    scalarDecimal: null,
+    verified: false,
+  });
+  assert.equal(timeReport.stopCode, 'HARD_STOP_TIME');
+  assert.equal(timeReport.haltedEarly, true);
+  assert.equal(timeReport.iterationsSaved, 2_000_000 - 45_000);
 });
 
 test('modular inverse and linear congruence solve valid collisions and flag degenerate ones', () => {
@@ -188,7 +303,7 @@ test('all built-in toy curves are valid prime-order y² = x³ + 7 (mod p) curves
   }
 });
 
-test('rho-worker solves a toy curve collision and terminates honestly on bounded secp256k1 timeout', async () => {
+test('rho-worker halts early on toy collision, enforces iteration cap, and enforces wall-clock time_limit', async () => {
   const messages = [];
   let resolveDone;
   globalThis.self = {
@@ -201,11 +316,15 @@ test('rho-worker solves a toy curve collision and terminates honestly on bounded
 
   const toyResult = await new Promise((resolve) => {
     resolveDone = resolve;
-    self.onmessage({ data: { type: 'start', runId: 1, mode: 'toy', curveId: 'toy-11', secretScalar: '519', maxIterations: 10_000, startA: '1', startB: '0', chunkSize: 100 } });
+    self.onmessage({ data: { type: 'start', runId: 1, mode: 'toy', curveId: 'toy-11', secretScalar: '519', maxIterations: 2_000_000, startA: '1', startB: '0', chunkSize: 500 } });
   });
   assert.equal(toyResult.type, 'collision');
+  assert.equal(toyResult.stopReason, 'EARLY_COLLISION');
   assert.equal(toyResult.verified, true);
   assert.equal(toyResult.scalarDecimal, '519');
+  assert.equal(toyResult.haltedEarly, true);
+  assert.ok(toyResult.iteration < 500, `expected early halt inside first chunk, got ${toyResult.iteration}`);
+  assert.equal(toyResult.iterationsSaved, 2_000_000 - toyResult.iteration);
   assert.ok(toyResult.elapsedMs > 0);
 
   // Small secp256k1 run must hit timeout honestly and NEVER emit a fake scalar like 10000000.
@@ -215,9 +334,23 @@ test('rho-worker solves a toy curve collision and terminates honestly on bounded
     self.onmessage({ data: { type: 'start', runId: 2, mode: 'secp256k1', publicKeyHex: pubHex, maxIterations: 15, startA: '1', startB: '0', chunkSize: 5 } });
   });
   assert.equal(secpResult.type, 'timeout');
+  assert.equal(secpResult.stopReason, 'HARD_STOP_ITERATIONS');
+  assert.equal(secpResult.haltedEarly, false);
   assert.equal(secpResult.iteration, 15);
+  assert.equal(secpResult.iterationsSaved, 0);
   assert.equal(secpResult.scalarDecimal, undefined);
   assert.equal(secpResult.branchCounts.dbl + secpResult.branchCounts.addG + secpResult.branchCounts.addP + secpResult.branchCounts.inf, 45);
+
+  // Wall-clock time budget must enforce HARD_STOP_TIME well before maxIterations.
+  const timeResult = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'start', runId: 3, mode: 'secp256k1', publicKeyHex: pubHex, maxIterations: 2_000_000, maxSeconds: 0.02, startA: '1', startB: '0', chunkSize: 250 } });
+  });
+  assert.equal(timeResult.type, 'time_limit');
+  assert.equal(timeResult.stopReason, 'HARD_STOP_TIME');
+  assert.equal(timeResult.haltedEarly, true);
+  assert.ok(timeResult.iteration < 2_000_000);
+  assert.equal(timeResult.iterationsSaved, 2_000_000 - timeResult.iteration);
 });
 
 test('formatting helpers render elapsed time, hex private key, and birthday probabilities cleanly', () => {

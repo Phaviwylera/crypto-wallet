@@ -64,11 +64,12 @@ function serializeToyState(point, a, b) {
   return { isZero: false, xHex: point.x.toString(), yHex: point.y.toString(), aHex: a.toString(), bHex: b.toString() };
 }
 
-function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chunkSize = 250 }) {
+function runSecp256k1({ runId, publicKeyHex, maxIterations, maxSeconds = null, startA, startB, chunkSize = 250 }) {
   const cleanHex = String(publicKeyHex).replace(/^0x/i, '').toLowerCase();
   const targetPoint = Point.fromBytes(hexToBytes(cleanHex));
   const a0 = BigInt(startA);
   const b0 = BigInt(startB);
+  const maxDurationMs = maxSeconds && Number(maxSeconds) > 0 ? Number(maxSeconds) * 1000 : null;
   const initial = initSecpPoint(a0, b0, targetPoint);
 
   let tortoise = initial;
@@ -85,12 +86,16 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
   const postSnapshot = (type, extra = {}) => {
     const elapsedMs = Math.max(performance.now() - startedAt, 0.01);
     const ratePerSec = (iteration * 1000) / elapsedMs;
+    const iterationsSaved = Math.max(0, maxIterations - iteration);
     self.postMessage({
       type,
       runId,
       mode: 'secp256k1',
       iteration,
       maxIterations,
+      maxSeconds: maxDurationMs ? Number(maxSeconds) : null,
+      iterationsSaved,
+      haltedEarly: type !== 'progress' && type !== 'timeout' && iteration < maxIterations,
       elapsedMs,
       ratePerSec,
       branchCounts: { ...branchCounts },
@@ -104,7 +109,11 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
     activeTimer = null;
     try {
       if (stopRequested) {
-        postSnapshot('stopped');
+        postSnapshot('stopped', { stopReason: 'MANUAL_STOP' });
+        return;
+      }
+      if (maxDurationMs !== null && performance.now() - startedAt >= maxDurationMs) {
+        postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
         return;
       }
       const chunkEnd = Math.min(iteration + chunkSize, maxIterations);
@@ -127,10 +136,13 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
         bH = hStep2.b;
         branchCounts[hStep2.branch] += 1;
 
+        // Primary stopping condition: halt immediately on R_i = R_{2i} and compute
+        // the modular inverse without consuming the remaining iteration budget.
         if (tortoise.equals(hare)) {
           const solved = solveLinearCongruence(aT, bT, aH, bH, SECP256K1_ORDER);
           if (!solved.solvable) {
             postSnapshot('degenerate', {
+              stopReason: 'EARLY_DEGENERATE',
               reason: solved.reason,
               congruence: {
                 aT: aT.toString(),
@@ -146,10 +158,11 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
           }
           const verified = BASE.multiply(solved.scalar).equals(targetPoint);
           if (!verified) {
-            postSnapshot('error', { message: 'Collision congruence failed independent d × G = P verification.' });
+            postSnapshot('error', { stopReason: 'WORKER_ERROR', message: 'Collision congruence failed independent d × G = P verification.' });
             return;
           }
           postSnapshot('collision', {
+            stopReason: 'EARLY_COLLISION',
             scalarDecimal: solved.scalar.toString(),
             scalarHex: formatPrivateKeyHex(solved.scalar),
             verified: true,
@@ -166,24 +179,33 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
           });
           return;
         }
+
+        if (maxDurationMs !== null && (iteration & 31) === 0 && performance.now() - startedAt >= maxDurationMs) {
+          postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
+          return;
+        }
       }
 
       if (stopRequested) {
-        postSnapshot('stopped');
+        postSnapshot('stopped', { stopReason: 'MANUAL_STOP' });
         return;
       }
       if (iteration >= maxIterations) {
-        postSnapshot('timeout');
+        postSnapshot('timeout', { stopReason: 'HARD_STOP_ITERATIONS' });
         return;
       }
       const now = performance.now();
-      if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || iteration === chunkEnd && lastProgressAt === 0) {
+      if (maxDurationMs !== null && now - startedAt >= maxDurationMs) {
+        postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
+        return;
+      }
+      if (now - lastProgressAt >= PROGRESS_INTERVAL_MS || (iteration === chunkEnd && lastProgressAt === 0)) {
         lastProgressAt = now;
         postSnapshot('progress');
       }
       activeTimer = setTimeout(runChunk, 0);
     } catch (error) {
-      self.postMessage({ type: 'error', runId, message: error?.message ?? String(error) });
+      self.postMessage({ type: 'error', runId, stopReason: 'WORKER_ERROR', message: error?.message ?? String(error) });
     }
   };
 
@@ -191,7 +213,7 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, startA, startB, chun
   activeTimer = setTimeout(runChunk, 0);
 }
 
-function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, startB, chunkSize = 400 }) {
+function runToyCurve({ runId, curveId, secretScalar, maxIterations, maxSeconds = null, startA, startB, chunkSize = 400 }) {
   const curve = getToyCurve(curveId);
   const secret = BigInt(secretScalar);
   if (secret < 1n || secret >= curve.n) {
@@ -200,6 +222,7 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
   const targetPoint = toyMul(secret, curve.G, curve.p);
   const a0 = BigInt(startA);
   const b0 = BigInt(startB);
+  const maxDurationMs = maxSeconds && Number(maxSeconds) > 0 ? Number(maxSeconds) * 1000 : null;
   const initial = toyAdd(
     a0 > 0n ? toyMul(a0, curve.G, curve.p) : null,
     b0 > 0n ? toyMul(b0, targetPoint, curve.p) : null,
@@ -220,6 +243,7 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
   const postSnapshot = (type, extra = {}) => {
     const elapsedMs = Math.max(performance.now() - startedAt, 0.01);
     const ratePerSec = (iteration * 1000) / elapsedMs;
+    const iterationsSaved = Math.max(0, maxIterations - iteration);
     self.postMessage({
       type,
       runId,
@@ -228,6 +252,9 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
       targetPoint: targetPoint ? { x: targetPoint.x.toString(), y: targetPoint.y.toString() } : null,
       iteration,
       maxIterations,
+      maxSeconds: maxDurationMs ? Number(maxSeconds) : null,
+      iterationsSaved,
+      haltedEarly: type !== 'progress' && type !== 'timeout' && iteration < maxIterations,
       elapsedMs,
       ratePerSec,
       branchCounts: { ...branchCounts },
@@ -241,7 +268,11 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
     activeTimer = null;
     try {
       if (stopRequested) {
-        postSnapshot('stopped');
+        postSnapshot('stopped', { stopReason: 'MANUAL_STOP' });
+        return;
+      }
+      if (maxDurationMs !== null && performance.now() - startedAt >= maxDurationMs) {
+        postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
         return;
       }
       const chunkEnd = Math.min(iteration + chunkSize, maxIterations);
@@ -261,10 +292,13 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
         branchCounts[hStep1.branch] += 1;
         branchCounts[hStep2.branch] += 1;
 
+        // Primary stopping condition: halt immediately on R_i = R_{2i} and solve
+        // the modular inverse without consuming the remaining iteration budget.
         if (toyEqual(tortoise, hare)) {
           const solved = solveLinearCongruence(aT, bT, aH, bH, curve.n);
           if (!solved.solvable) {
             postSnapshot('degenerate', {
+              stopReason: 'EARLY_DEGENERATE',
               reason: solved.reason,
               congruence: {
                 aT: aT.toString(),
@@ -280,10 +314,11 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
           }
           const verified = toyEqual(toyMul(solved.scalar, curve.G, curve.p), targetPoint);
           if (!verified) {
-            postSnapshot('error', { message: 'Collision congruence failed independent d × G = P verification.' });
+            postSnapshot('error', { stopReason: 'WORKER_ERROR', message: 'Collision congruence failed independent d × G = P verification.' });
             return;
           }
           postSnapshot('collision', {
+            stopReason: 'EARLY_COLLISION',
             scalarDecimal: solved.scalar.toString(),
             scalarHex: `0x${solved.scalar.toString(16)}`,
             verified: true,
@@ -301,24 +336,33 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, startA, star
           });
           return;
         }
+
+        if (maxDurationMs !== null && (iteration & 63) === 0 && performance.now() - startedAt >= maxDurationMs) {
+          postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
+          return;
+        }
       }
 
       if (stopRequested) {
-        postSnapshot('stopped');
+        postSnapshot('stopped', { stopReason: 'MANUAL_STOP' });
         return;
       }
       if (iteration >= maxIterations) {
-        postSnapshot('timeout');
+        postSnapshot('timeout', { stopReason: 'HARD_STOP_ITERATIONS' });
         return;
       }
       const now = performance.now();
+      if (maxDurationMs !== null && now - startedAt >= maxDurationMs) {
+        postSnapshot('time_limit', { stopReason: 'HARD_STOP_TIME' });
+        return;
+      }
       if (now - lastProgressAt >= PROGRESS_INTERVAL_MS) {
         lastProgressAt = now;
         postSnapshot('progress');
       }
       activeTimer = setTimeout(runChunk, 0);
     } catch (error) {
-      self.postMessage({ type: 'error', runId, message: error?.message ?? String(error) });
+      self.postMessage({ type: 'error', runId, stopReason: 'WORKER_ERROR', message: error?.message ?? String(error) });
     }
   };
 
@@ -339,7 +383,7 @@ self.onmessage = (event) => {
       if (data.mode === 'toy') runToyCurve(data);
       else runSecp256k1(data);
     } catch (error) {
-      self.postMessage({ type: 'error', runId: data.runId, message: error?.message ?? String(error) });
+      self.postMessage({ type: 'error', runId: data.runId, stopReason: 'WORKER_ERROR', message: error?.message ?? String(error) });
     }
   }
 };
