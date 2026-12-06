@@ -4,10 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { buildNativeHuntArgs, nativeCampaignName, validateNativePuzzleRange } from '../scripts/native-puzzle-api.mjs';
 import { createNativePuzzleState, firstNativePuzzleChunk, formatNativePuzzleProgress, nativePuzzleProgressPercent, nativePuzzleRequest, nativePuzzleStatusMarkup, nextNativePuzzleChunk } from '../src/native-puzzle.js';
 
-test('main navigation includes a Scanner link to the native scanner panel', async () => {
+test('main navigation includes a Native scanner link to the native scanner panel', async () => {
   const source = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
   const scannerMarkup = await readFile(new URL('../src/native-puzzle.js', import.meta.url), 'utf8');
-  assert.match(source, /<a href="#native-puzzle">Scanner<\/a>/);
+  assert.match(source, /<a href="#native-puzzle">Native scanner<\/a>/);
   assert.match(scannerMarkup, /id="native-puzzle"/);
 });
 
