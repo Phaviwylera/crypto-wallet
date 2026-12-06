@@ -38,6 +38,15 @@ import {
   validateTargetPair,
   verifyMitmMatch,
 } from './mitm-core.js';
+import {
+  OFFSET_ADVANCE_MODES,
+  buildOffsetCampaignSnapshot,
+  decideAutoChain,
+  deriveSweepCursor,
+  normalizeOffsetPlan,
+  readOffsetCampaignSnapshot,
+  summarizeOffsetPlan,
+} from './offset-campaign.js';
 
 const TABS = [
   ['scanner', 'MITM & Hybrid'],
@@ -74,6 +83,14 @@ const state = {
   formError: '',
   run: null,
   history: [],
+  // Auto-offset campaign bookkeeping (see offset-campaign.js).
+  chain: {
+    chainedRuns: 0,
+    collisionsSeen: 0,
+    lastResumeOffset: null,
+    lastDecision: null,
+    stopReason: '',
+  },
   integrity: {
     running: false,
     result: null,
@@ -298,6 +315,114 @@ function currentValidation() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Auto-offset campaign helpers (manual → automatic until collision)
+// ---------------------------------------------------------------------------
+
+function currentOffsetPlan(options = null) {
+  const parsed = options ? { ok: true, options } : safeCurrentOptions();
+  if (!parsed.ok) return null;
+  const o = parsed.options;
+  try {
+    return normalizeOffsetPlan({
+      autoWindows: o.autoWindows,
+      maxSeconds: o.maxSeconds,
+      direction: o.direction,
+      maxSpace: o.maxOffsetSpace,
+      windowSpan: o.windowSpan,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function cursorForRun(run, options = null) {
+  if (!run) return null;
+  const parsed = options ? { ok: true, options } : safeCurrentOptions();
+  const maxSpace = parsed.ok ? parsed.options.maxOffsetSpace : 0n;
+  const windowSpan = parsed.ok ? parsed.options.windowSpan : BigInt(run.stride || 1) * BigInt(run.giantSteps || 1);
+  return deriveSweepCursor({
+    status: run.status,
+    direction: run.direction,
+    startOffset: run.startOffset,
+    currentOffset: run.currentOffset,
+    currentWindowIndex: run.currentWindowIndex,
+    giantSteps: run.giantSteps,
+    giantChecked: run.giantChecked,
+    stride: run.stride,
+    bookSize: run.bookSize,
+    windowSpan: run.windowSpan ?? windowSpan,
+    maxSpace,
+  });
+}
+
+// Keeps the form's start offset mirrored onto the stopped run's resume cursor.
+// Without this, a reload or a manual re-start would quietly begin again at the
+// old centre and re-test keys the sweep already proved absent.
+function syncStartOffsetToCursor(options = null) {
+  const run = state.run;
+  if (!run || run.status === 'running') return;
+  const cursor = cursorForRun(run, options);
+  if (!cursor || cursor.atEdge) return;
+  state.startOffset = cursor.resumeOffset;
+}
+
+function stoppedRunCursor(options = null) {
+  const run = state.run;
+  if (!run || run.status === 'running') return null;
+  return cursorForRun(run, options);
+}
+
+function resetChain(keepStopReason = false) {
+  state.chain = {
+    chainedRuns: 0,
+    collisionsSeen: 0,
+    lastResumeOffset: null,
+    lastDecision: null,
+    stopReason: keepStopReason ? state.chain.stopReason : '',
+    pendingRestore: false,
+  };
+}
+
+// The single place where a hard stop either chains the next disjoint slice or
+// records exactly which collision/plan rule ended the sweep.
+function maybeAutoAdvanceChain(status) {
+  const run = state.run;
+  if (!run) return false;
+  const plan = currentOffsetPlan();
+  if (!plan || !plan.autoAdvance) return false;
+  const cursor = cursorForRun(run);
+  if (!cursor) return false;
+  const decision = decideAutoChain({
+    status,
+    cursor,
+    plan,
+    previousResumeOffset: state.chain.lastResumeOffset,
+    chainedRuns: state.chain.chainedRuns,
+    scannedKeysThisRun: Number(cumulativeKeysForRun(run)),
+  });
+  state.chain.lastDecision = decision;
+  state.chain.collisionsSeen += decision.collisions;
+  if (!decision.chain || !decision.nextStartOffset) {
+    state.chain.stopReason = decision.reason;
+    render();
+    toast(decision.reason === 'space_edge'
+      ? 'Auto-offset reached the edge of the offset space — sweep complete.'
+      : decision.reason === 'collision'
+        ? `Auto-offset halted on a collision: ${decision.detail}`
+        : `Auto-offset stopped (${decision.reason}).`, decision.reason === 'collision');
+    return false;
+  }
+  state.startOffset = decision.nextStartOffset;
+  state.direction = decision.nextDirection;
+  state.chain.lastResumeOffset = decision.nextStartOffset;
+  state.chain.chainedRuns = decision.chainedRuns;
+  state.chain.stopReason = '';
+  toast(`Auto-offset slice #${decision.chainedRuns} → ${formatBigIntCompact(BigInt(decision.nextStartOffset))} (Book stays hot)`);
+  startCampaign({ autoChained: true });
+  return true;
+}
+
 function budgetSnapshot(run, effectiveRate = null, elapsedOverride = null) {
   if (run) {
     const opsCompleted = (run.bookBuilt || 0) + (run.giantChecked || 0);
@@ -458,6 +583,50 @@ function exactRangeNote(o) {
   return o.isStrideContiguous
     ? 'Contiguous O(√W) Meet-in-the-Middle window starting from base scalar.'
     : `Sparse strided sampling (stride S = ${o.stride.toString()} > Book size B = ${o.bookSize}).`;
+}
+
+function offsetCampaignMarkup(o) {
+  const busy = isRunning();
+  const plan = currentOffsetPlan();
+  const chain = state.chain;
+  const run = state.run;
+  const cursor = stoppedRunCursor(o);
+  const summary = plan && o ? summarizeOffsetPlan({ plan, cursor, maxSpace: plan.maxSpace, keysPerWindow: o.windowWidth }) : null;
+  const decision = chain.lastDecision;
+  const lastOutcome = decision
+    ? decision.chain
+      ? `slice #${decision.chainedRuns} started at offset ${formatBigIntCompact(BigInt(decision.nextStartOffset || '0'))}`
+      : `stopped: ${esc(decision.reason)}`
+    : chain.stopReason ? `stopped: ${esc(chain.stopReason)}` : 'waiting for the first hard stop';
+  return `<div class="offset-campaign" id="offset-campaign-box">
+    <div class="campaign-head">
+      <strong>Offset advance · manual → automatic until collision</strong>
+      <span class="cache-pill ${chain.chainedRuns ? 'hot' : ''}" id="oc-chain-pill">${chain.chainedRuns ? `${chain.chainedRuns} slice(s) chained` : 'NO CHAIN'}</span>
+    </div>
+    <div class="oc-modes" role="radiogroup" aria-label="Offset advance mode">
+      ${OFFSET_ADVANCE_MODES.map((m) => {
+        const value = m.id === 'continuous' ? '0' : m.id === 'manual' ? '1' : String(Math.max(2, Number(state.autoWindows) || 2));
+        const checked = state.autoWindows === value;
+        return `<label class="oc-mode ${checked ? 'active' : ''}">
+          <input type="radio" name="offset-mode" value="${esc(value)}" data-offset-mode="${esc(value)}" ${checked ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+          <span><b>${esc(m.label)}</b><small>${esc(m.summary)}</small></span>
+        </label>`;
+      }).join('')}
+    </div>
+    <div class="oc-grid">
+      <div><span>Plan</span><code id="oc-plan">${esc(plan ? plan.modeLabel : '—')}</code></div>
+      <div><span>Resume cursor</span><code id="oc-cursor">${cursor ? esc(formatBigIntCompact(BigInt(cursor.resumeOffset))) : '—'}</code></div>
+      <div><span>Windows to edge</span><code id="oc-left">${summary?.windowsToEdge === null || summary?.windowsToEdge === undefined ? '—' : summary.windowsToEdge.toLocaleString('en-US')}</code></div>
+      <div><span>Offset space</span><code id="oc-space">${plan ? formatBigIntCompact(BigInt(plan.maxSpace)) : '—'}</code></div>
+    </div>
+    <p class="oc-note">${chain.stopReason === 'collision' && decision
+      ? `<strong class="bad">Collision halt:</strong> ${esc(decision.detail)}`
+      : chain.stopReason === 'space_edge'
+        ? '<strong class="ok">Edge reached:</strong> the sweep advanced to the last disjoint window in this offset space — nothing left to overlap.'
+        : chain.chainedRuns
+          ? `<strong class="ok">Auto-chained:</strong> ${esc(lastOutcome)} · Book stays hot · overlap guard armed just before every relaunch.`
+          : 'Completed windows advance by exactly one window span; partial windows resume where they stopped. Any overlap, wrap past the offset space, or backwards cursor is refused as a collision rather than silently re-tested.'}</p>
+  </div>`;
 }
 
 function statusBarMarkup() {
@@ -880,13 +1049,15 @@ function scannerTabMarkup(validation) {
             </div>
           </div>
           <div class="field" style="margin-bottom:0">
-            <label for="auto-windows">Auto-advance windows (Book built once · 0 = continuous, max ${MAX_AUTO_WINDOWS})</label>
+            <label for="auto-windows">Auto-advance windows (Book built once · 0 = until collision, max ${MAX_AUTO_WINDOWS})</label>
             <input id="auto-windows" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.autoWindows)}" ${busy ? 'disabled' : ''}>
             <div class="preset-row">
               ${AUTO_WINDOW_PRESETS.map((ap) => `<button class="preset-pill ${curAuto === ap.value ? 'active' : ''}" type="button" data-auto-preset="${ap.value}" ${busy ? 'disabled' : ''}>${esc(ap.label)}</button>`).join('')}
             </div>
           </div>
         </div>
+
+        ${offsetCampaignMarkup(o)}
 
         <div class="window-pill-box" id="window-summary">
           <div><span>Keys / window</span><b id="ws-keys">${o ? esc(formatBigIntCompact(o.windowWidth)) : '—'}</b></div>
@@ -1321,6 +1492,9 @@ function finalizeRun(status, extra = {}) {
   }
   run.ratePerSec = run.totalOpsExecuted > 0 ? (run.totalOpsExecuted * 1000) / run.elapsedMs : 0;
   run.postProcessing = buildMitmPostProcessingReport(run);
+  // Manual → automatic: the form cursor always reflects the true resume point,
+  // so even a manual re-start continues instead of re-scanning proven keys.
+  if (status !== 'match') syncStartOffsetToCursor();
   state.history.unshift({
     id: run.id,
     status: run.status,
@@ -1340,6 +1514,10 @@ function finalizeRun(status, extra = {}) {
     toast(`Time budget (${run.maxSeconds}s) reached — checkpoint & cached Book ready.`);
   } else if (status === 'error') {
     toast(run.message || 'Worker reported an error.', true);
+  }
+  // Keep auto-advancing (untouched by a match/error) until the sweep collides.
+  if (status !== 'match' && status !== 'error') {
+    maybeAutoAdvanceChain(status);
   }
 }
 
@@ -1369,8 +1547,14 @@ function buildCandidatesList(options) {
   return [{ kind: 'anchor', label: `base 0x${options.startOffset.toString(16)}`, maxSpace: options.maxOffsetSpace }];
 }
 
-function startCampaign() {
+function startCampaign({ autoChained = false } = {}) {
   if (isRunning()) return;
+  if (!autoChained) {
+    // A restored checkpoint keeps its chain bookkeeping (and its place in a
+    // fixed-N plan); a fresh operator start begins a new sweep.
+    if (state.chain.pendingRestore) state.chain.pendingRestore = false;
+    else resetChain();
+  }
   const validation = currentValidation();
   if (!validation.valid) {
     state.formError = validation.message;
@@ -1385,6 +1569,11 @@ function startCampaign() {
   }
   state.formError = '';
   const options = parsed.options;
+  // With chained slices, exactly one window runs per slice and the offset chain
+  // advances between slices, so every stop is an overlap-checked step. Without
+  // chaining, the campaign keeps its own in-run window loop (Book built once).
+  const campaignPlan = currentOffsetPlan(options);
+  if (campaignPlan?.autoAdvance && campaignPlan.chainTimeSlices) options.autoWindows = 1;
   const stratObj = MITM_STRATEGIES.find((s) => s.id === options.strategy) || MITM_STRATEGIES[0];
   const publicKeyHex = validation.checked?.publicKey.uncompressedHex || '';
   const expectedAddress = validation.checked?.effectiveAddress || validation.effectiveAddress || '';
@@ -1431,6 +1620,8 @@ function startCampaign() {
     completedWindowsKeys: '0',
     totalKeysCovered: '0',
     windowWidth: options.windowWidth.toString(),
+    windowSpan: options.windowSpan.toString(),
+    maxOffsetSpace: options.maxOffsetSpace.toString(),
     effectiveSpaceBits: options.effectiveSpaceBits,
     maxSeconds: options.maxSeconds,
     startOffset: options.startOffset.toString(),
@@ -1904,6 +2095,7 @@ function resetWorkspace() {
   if (isRunning()) return;
   state.run = null;
   state.formError = '';
+  resetChain();
   render();
 }
 
@@ -1965,8 +2157,24 @@ function applyCheckpoint(rawText) {
     state.maxSeconds = cp.maxSeconds;
     state.formError = '';
     state.run = null;
+    const restored = readOffsetCampaignSnapshot({ autoOffset: cp.autoOffset });
+    if (cp.autoOffset) {
+      state.autoWindows = String(restored.autoWindows);
+      state.chain = {
+        chainedRuns: restored.chainedRuns,
+        collisionsSeen: restored.collisionsSeen,
+        lastResumeOffset: restored.resumeOffset ?? null,
+        lastDecision: null,
+        stopReason: restored.atEdge ? 'space_edge' : '',
+        pendingRestore: true,
+      };
+    } else {
+      resetChain();
+    }
     render();
-    toast(`Checkpoint loaded · resuming at offset ${formatBigIntCompact(BigInt(cp.startOffset))} (${cp.cumulativeWindows} prior window(s)).`);
+    const planNote = cp.autoOffset ? ` · auto-offset ${restored.modeLabel} (${restored.chainedRuns} chained)` : '';
+    toast(`Checkpoint loaded · resuming at offset ${formatBigIntCompact(BigInt(cp.startOffset))} (${cp.cumulativeWindows} prior window(s))${planNote}.`);
+    if (cp.resumeWarning) toast(cp.resumeWarning, true);
   } catch (error) {
     toast(`Invalid checkpoint: ${error?.message ?? String(error)}`, true);
   }
@@ -2042,6 +2250,12 @@ app.addEventListener('click', (event) => {
     render();
     return;
   }
+  if (target.dataset.offsetMode !== undefined && !isRunning()) {
+    state.autoWindows = target.dataset.offsetMode;
+    state.formError = '';
+    render();
+    return;
+  }
   if (target.dataset.autoPreset !== undefined && !isRunning()) {
     state.autoWindows = target.dataset.autoPreset;
     state.formError = '';
@@ -2071,12 +2285,28 @@ app.addEventListener('click', (event) => {
     const input = document.querySelector('#checkpoint-file-input');
     if (input) input.click();
   } else if (action === 'export-checkpoint' && state.run) {
-    const cp = serializeCheckpoint(state.run, currentFormSnapshot());
+    const plan = currentOffsetPlan();
+    const cursor = cursorForRun(state.run);
+    const snapshot = currentFormSnapshot();
+    snapshot.autoOffset = buildOffsetCampaignSnapshot({
+      plan,
+      cursor,
+      chainedRuns: state.chain.chainedRuns,
+      collisions: state.chain.collisionsSeen,
+    });
+    const cp = serializeCheckpoint(state.run, snapshot);
     downloadJson(`seedlab-mitm-checkpoint-run-${state.run.id}.json`, cp);
     toast('Saved resumable JSON checkpoint.');
   } else if (action === 'advance-offset' && state.run && !isRunning()) {
     const rep = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
-    state.startOffset = rep.checkpoint.nextResumeOffset;
+    const cursor = cursorForRun(state.run);
+    const nextOffset = cursor?.atEdge ? null : rep.checkpoint.nextResumeOffset;
+    if (!nextOffset) {
+      toast('Offset sweep is already at the edge of its space — nothing left to advance into.', true);
+      return;
+    }
+    state.startOffset = nextOffset;
+    state.chain.lastResumeOffset = nextOffset;
     state.run = null;
     render();
     toast(`Offset advanced to ${formatBigIntCompact(BigInt(state.startOffset))} — cached Book stays hot!`);
@@ -2144,10 +2374,17 @@ app.addEventListener('click', (event) => {
 
 app.addEventListener('change', (event) => {
   const el = event.target;
+  if (el.name === 'offset-mode' && !isRunning()) {
+    state.autoWindows = el.value;
+    state.formError = '';
+    render();
+    return;
+  }
   if (el.name === 'mitm-strategy' && !isRunning()) {
     state.strategy = el.value;
     state.formError = '';
     state.run = null;
+    resetChain();
     render();
     return;
   }

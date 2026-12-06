@@ -173,6 +173,26 @@ Every puzzle #N has inclusive bounds `2^(N−1)` through `2^N−1`. The UI can f
 
 The catalog does not enumerate or export candidate private keys and does not scan unrelated wallets for balances. If a bounded search finds a scalar for a recognized catalog address, the results list it and offer download and clipboard export. Export independently requires the scalar to be inside the published bounds, recomputes `scalar × G`, checks it against the supplied public point, and verifies the compressed P2PKH address before including the decimal scalar and 32-byte hexadecimal private key. It explicitly reports that no balance was checked. Large published ranges remain computationally infeasible even though they are narrower than the full secp256k1 range.
 
+### MITM scanner auto-offset campaigns
+
+The MITM scanner ([`/mitm-scanner.html`](mitm-scanner.html)) used to leave one manual step at every hard stop: you clicked **Advance offset →** to move the start offset forward and reuse the cached Book. That was fine for one window and quietly error-prone for a long sweep, because a wrong step either re-tests keys that were already proven absent or skips keys that were never tested.
+
+The offset cursor is now a first-class, tested campaign (`src/mitm-scanner/offset-campaign.js`) with three modes:
+
+- **Manual** — one window, then stop. Click **Advance offset →** yourself.
+- **Auto · N windows** — a fixed number of disjoint windows, Book built once.
+- **Auto · Until collision** — keep advancing one overlap-checked window at a time until the sweep collides, meaning a verified match, the edge of the allowed offset space, or a refused resume.
+
+With a wall-clock budget set, each auto slice runs exactly one window; without one, the campaign keeps its own in-run window loop. Every relaunch is checked before it starts:
+
+- a completed window advances by exactly one window span (never less, never a partial rewind);
+- a window that stopped mid-sweep resumes at its own start, so re-work is possible but skipped keys are not;
+- a resume offset that would leave the offset space is refused instead of wrapping modulo the curve order (the scanner also warns when a checkpoint's sparse `pure_mitm` stride `S > B` makes the saved cursor non-contiguous);
+- a resume offset behind the last safe cursor, or overlapping the window just scanned, halts the sweep and reports the overlap in keys;
+- auto-advancing campaigns continue **forward** even when the sweep was started bidirectional, because alternating around a moving centre cannot be proven disjoint.
+
+The chain state (mode, chained slices, collisions seen, resume cursor) is written into the resumable JSON checkpoint and restored on load, so a reloaded sweep continues where it stopped instead of re-covering ground. `npm run test:offset` runs the pure engine suite (16 tests, including a full `[centre, edge)` coverage proof where every successive window is exactly disjoint and gap-free); `npm run test:search` includes it alongside the mitm-scanner suite.
+
 ### Native C public-puzzle scanner (persistent backend)
 
 The **Native pzsolve address scanner** panel integrates the optimized native runner instead of using browser JavaScript for large public-puzzle address scans. The browser calls relative, same-origin `/api/native-puzzle/*` endpoints. Both the Vite dev/preview server and the production Node server implement these routes. Static hosting, including the Vercel static deployment, cannot start or checkpoint native processes and reports the scanner as unavailable.
