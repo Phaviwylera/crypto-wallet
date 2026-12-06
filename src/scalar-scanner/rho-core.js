@@ -120,6 +120,337 @@ export function solveLinearCongruence(aT, bT, aH, bH, order) {
   return { solvable: true, scalar, da, db, inverse };
 }
 
+export function parseScalarInput(raw, label, { allowZero = true, modulus = null } = {}) {
+  const cleaned = String(raw ?? '').trim().replace(/[,\s_]/g, '');
+  if (!cleaned) throw new Error(`${label} is required.`);
+  let value;
+  if (/^0[xX][0-9a-fA-F]+$/.test(cleaned)) {
+    value = BigInt(cleaned);
+  } else if (/^\d+$/.test(cleaned)) {
+    value = BigInt(cleaned);
+  } else {
+    throw new Error(`${label} must be a non-negative decimal integer or 0x-prefixed hex value.`);
+  }
+  if (!allowZero && value === 0n) {
+    throw new Error(`${label} must be at least 1.`);
+  }
+  if (modulus !== null && value >= modulus) {
+    throw new Error(`${label} must be strictly less than curve order N.`);
+  }
+  return value;
+}
+
+// Executes the 3-step Pollard's Rho finish line upon collision R_i = R_{2i}:
+//   1. STOP:      Confirm halt & verify R_t = a_t·G + b_t·P equals R_h = a_h·G + b_h·P when P is supplied.
+//   2. CALCULATE: Compute d = (a_t - a_h) * mod_inverse(b_h - b_t, N) mod N with inverse & congruence proofs.
+//   3. VERIFY:    Reconstruct Q = d·G (and EIP-55 address on secp256k1) and compare against P_target.
+export function executeCollisionFinalStep({
+  mode = 'secp256k1',
+  aT,
+  bT,
+  aH,
+  bH,
+  publicKeyHex = '',
+  expectedAddress = '',
+  curveId = 'toy-15',
+  targetPoint = null,
+}) {
+  const isToy = mode === 'toy';
+  const curve = isToy ? getToyCurve(curveId) : null;
+  const order = isToy ? curve.n : SECP256K1_ORDER;
+
+  const at = typeof aT === 'bigint' ? mod(aT, order) : parseScalarInput(aT, 'Tortoise aₜ', { allowZero: true, modulus: order });
+  const bt = typeof bT === 'bigint' ? mod(bT, order) : parseScalarInput(bT, 'Tortoise bₜ', { allowZero: true, modulus: order });
+  const ah = typeof aH === 'bigint' ? mod(aH, order) : parseScalarInput(aH, 'Hare aₕ', { allowZero: true, modulus: order });
+  const bh = typeof bH === 'bigint' ? mod(bH, order) : parseScalarInput(bH, 'Hare bₕ', { allowZero: true, modulus: order });
+
+  let secpTarget = null;
+  let parsedPub = null;
+  let parsedAddr = null;
+  let toyTarget = null;
+  let collisionConfirmed = null;
+
+  if (isToy) {
+    if (targetPoint && targetPoint.x !== undefined && targetPoint.y !== undefined) {
+      const tx = typeof targetPoint.x === 'bigint' ? targetPoint.x : parseScalarInput(targetPoint.x, 'Target P.x', { allowZero: true, modulus: curve.p });
+      const ty = typeof targetPoint.y === 'bigint' ? targetPoint.y : parseScalarInput(targetPoint.y, 'Target P.y', { allowZero: true, modulus: curve.p });
+      if (mod(ty * ty - (tx ** 3n + 7n), curve.p) !== 0n) {
+        throw new Error(`Target point P=(${tx}, ${ty}) is not on ${curve.label} (y² ≡ x³ + 7 mod ${curve.p}).`);
+      }
+      toyTarget = { x: tx, y: ty };
+      const rt = toyAdd(at > 0n ? toyMul(at, curve.G, curve.p) : null, bt > 0n ? toyMul(bt, toyTarget, curve.p) : null, curve.p);
+      const rh = toyAdd(ah > 0n ? toyMul(ah, curve.G, curve.p) : null, bh > 0n ? toyMul(bh, toyTarget, curve.p) : null, curve.p);
+      collisionConfirmed = toyEqual(rt, rh);
+    }
+  } else {
+    if (String(publicKeyHex ?? '').trim()) {
+      parsedPub = parseSecp256k1PublicKey(publicKeyHex);
+      if (!parsedPub.valid) throw new Error(parsedPub.reason);
+      secpTarget = Point.fromBytes(hexToBytes(parsedPub.uncompressedHex.slice(2)));
+      const rt = initSecpPoint(at, bt, secpTarget);
+      const rh = initSecpPoint(ah, bh, secpTarget);
+      collisionConfirmed = rt.equals(rh);
+    }
+    if (String(expectedAddress ?? '').trim()) {
+      parsedAddr = parseEthereumAddress(expectedAddress);
+      if (!parsedAddr.valid) throw new Error(parsedAddr.reason);
+    }
+  }
+
+  const solved = solveLinearCongruence(at, bt, ah, bh, order);
+  const baseCongruence = {
+    aT: at.toString(),
+    bT: bt.toString(),
+    aH: ah.toString(),
+    bH: bh.toString(),
+    da: solved.da.toString(),
+    db: solved.db.toString(),
+    order: order.toString(),
+  };
+
+  if (!solved.solvable) {
+    return {
+      status: 'degenerate',
+      mode: isToy ? 'toy' : 'secp256k1',
+      curveLabel: isToy ? curve.label : 'secp256k1 (256-bit)',
+      verified: false,
+      collisionConfirmed,
+      reason: solved.reason,
+      congruence: baseCongruence,
+      steps: {
+        stop: {
+          passed: collisionConfirmed !== false,
+          collisionConfirmed,
+          detail: collisionConfirmed === true
+            ? 'Confirmed R_t = aₜ·G + bₜ·P equals R_h = aₕ·G + bₕ·P; walk halted immediately.'
+            : collisionConfirmed === false
+              ? 'Warning: supplied (aₜ, bₜ) and (aₕ, bₕ) do not yield equal curve points on P_target.'
+              : 'No target point supplied; skipped R_t ?= R_h pre-check.',
+        },
+        calculate: {
+          passed: false,
+          reason: solved.reason,
+          da: solved.da.toString(),
+          db: solved.db.toString(),
+          inverse: null,
+          inverseVerified: false,
+          congruenceVerified: false,
+          scalarDecimal: null,
+          scalarHex: null,
+        },
+        verify: {
+          passed: false,
+          skipped: true,
+          detail: 'Skipped because (bₕ − bₜ) has no modular inverse mod N.',
+        },
+      },
+    };
+  }
+
+  const d = solved.scalar;
+  const inverseVerified = mod(solved.db * solved.inverse, order) === 1n;
+  const lhs = mod(at + bt * d, order);
+  const rhs = mod(ah + bh * d, order);
+  const congruenceVerified = lhs === rhs;
+  const congruence = {
+    ...baseCongruence,
+    inverse: solved.inverse.toString(),
+    lhs: lhs.toString(),
+    rhs: rhs.toString(),
+    inverseVerified,
+    congruenceVerified,
+  };
+
+  if (isToy) {
+    const derivedPt = toyMul(d, curve.G, curve.p);
+    const derivedPoint = derivedPt ? { x: derivedPt.x.toString(), y: derivedPt.y.toString() } : null;
+    const matchesTargetPoint = toyTarget ? toyEqual(derivedPt, toyTarget) : null;
+    const targetOk = matchesTargetPoint !== false;
+    const verified = Boolean(inverseVerified && congruenceVerified && matchesTargetPoint === true);
+    const status = matchesTargetPoint === false
+      ? 'mismatch'
+      : verified
+        ? 'verified'
+        : 'computed';
+
+    return {
+      status,
+      mode: 'toy',
+      curveId: curve.id,
+      curveLabel: curve.label,
+      verified,
+      collisionConfirmed,
+      scalarDecimal: d.toString(),
+      scalarHex: `0x${d.toString(16)}`,
+      derivedPoint,
+      targetPoint: toyTarget ? { x: toyTarget.x.toString(), y: toyTarget.y.toString() } : null,
+      matchesTargetPoint,
+      congruence,
+      reason: targetOk
+        ? (verified ? 'Verified: d · G equals P_target.' : 'Scalar computed from congruence; supply P_target to verify d · G = P_target.')
+        : 'Mismatch: computed d · G does not equal P_target — check that Rᵢ = R₂ᵢ and (a, b) coefficients are valid.',
+      steps: {
+        stop: {
+          passed: collisionConfirmed !== false,
+          collisionConfirmed,
+          detail: collisionConfirmed === true
+            ? 'R_t = aₜ·G + bₜ·P equals R_h = aₕ·G + bₕ·P — scanning stopped immediately.'
+            : collisionConfirmed === false
+              ? 'Supplied (aₜ, bₜ) and (aₕ, bₕ) do not form a collision for this P_target.'
+              : 'Halt acknowledged; provide P=(x, y) to also confirm R_t = R_h.',
+        },
+        calculate: {
+          passed: inverseVerified && congruenceVerified,
+          da: solved.da.toString(),
+          db: solved.db.toString(),
+          inverse: solved.inverse.toString(),
+          inverseVerified,
+          congruenceVerified,
+          scalarDecimal: d.toString(),
+          scalarHex: `0x${d.toString(16)}`,
+        },
+        verify: {
+          passed: matchesTargetPoint === true,
+          skipped: matchesTargetPoint === null,
+          matchesTargetPoint,
+          derivedPoint,
+          detail: matchesTargetPoint === true
+            ? `d · G = (${derivedPoint.x}, ${derivedPoint.y}) matches P_target exactly.`
+            : matchesTargetPoint === false
+              ? `d · G = (${derivedPoint?.x ?? '∞'}, ${derivedPoint?.y ?? '∞'}) ≠ P_target (${toyTarget.x}, ${toyTarget.y}).`
+              : `Derived d · G = (${derivedPoint?.x ?? '∞'}, ${derivedPoint?.y ?? '∞'}). Provide P_target to verify equality.`,
+        },
+      },
+    };
+  }
+
+  const derivedPt = BASE.multiply(d);
+  const uncompressedBytes = derivedPt.toBytes(false);
+  const compressedBytes = derivedPt.toBytes(true);
+  const derivedPublicKeyUncompressed = `0x${bytesToHex(uncompressedBytes)}`;
+  const derivedPublicKeyCompressed = `0x${bytesToHex(compressedBytes)}`;
+  const derivedAddress = eip55Checksum(keccak_256(uncompressedBytes.slice(1)).slice(12));
+  const matchesTargetPoint = secpTarget ? derivedPt.equals(secpTarget) : null;
+  const matchesTargetAddress = parsedAddr ? derivedAddress.toLowerCase() === parsedAddr.lower : null;
+  const hasAnyTarget = matchesTargetPoint !== null || matchesTargetAddress !== null;
+  const anyMismatch = matchesTargetPoint === false || matchesTargetAddress === false;
+  const verified = Boolean(inverseVerified && congruenceVerified && hasAnyTarget && !anyMismatch);
+  const status = anyMismatch ? 'mismatch' : verified ? 'verified' : 'computed';
+
+  return {
+    status,
+    mode: 'secp256k1',
+    curveLabel: 'secp256k1 (256-bit)',
+    verified,
+    collisionConfirmed,
+    scalarDecimal: d.toString(),
+    scalarHex: formatPrivateKeyHex(d),
+    derivedPublicKeyUncompressed,
+    derivedPublicKeyCompressed,
+    derivedAddress,
+    matchesTargetPoint,
+    matchesTargetAddress,
+    congruence,
+    reason: anyMismatch
+      ? 'Mismatch: reconstructed d · G (or its Keccak-256 address) does not match the supplied target.'
+      : verified
+        ? 'Verified: d · G reproduces the exact secp256k1 public key and Ethereum address.'
+        : 'Scalar computed from congruence; paste P_target or an Ethereum address to confirm d · G = P_target.',
+    steps: {
+      stop: {
+        passed: collisionConfirmed !== false,
+        collisionConfirmed,
+        detail: collisionConfirmed === true
+          ? 'Confirmed R_t = aₜ·G + bₜ·P equals R_h = aₕ·G + bₕ·P — scanning halted immediately.'
+          : collisionConfirmed === false
+            ? 'Supplied (aₜ, bₜ) and (aₕ, bₕ) do not collide on this P_target.'
+            : 'Halt acknowledged; supply P_target to also verify R_t = R_h.',
+      },
+      calculate: {
+        passed: inverseVerified && congruenceVerified,
+        da: solved.da.toString(),
+        db: solved.db.toString(),
+        inverse: solved.inverse.toString(),
+        inverseVerified,
+        congruenceVerified,
+        scalarDecimal: d.toString(),
+        scalarHex: formatPrivateKeyHex(d),
+      },
+      verify: {
+        passed: verified,
+        skipped: !hasAnyTarget,
+        matchesTargetPoint,
+        matchesTargetAddress,
+        derivedPublicKeyUncompressed,
+        derivedPublicKeyCompressed,
+        derivedAddress,
+        detail: anyMismatch
+          ? `d · G derives ${derivedAddress}, which does not match target.`
+          : verified
+            ? `d · G matches P_target and derives EIP-55 ${derivedAddress}.`
+            : `Reconstructed d · G → ${derivedAddress}. Supply P_target or address to verify match.`,
+      },
+    },
+  };
+}
+
+// Builds a fresh ephemeral algebraic collision sample (a_t·G + b_t·P = a_h·G + b_h·P)
+// using caller-provided cryptographic randomness so users can test Stop → Calculate → Verify
+// locally without hardcoded keys or third-party targets.
+export function buildSyntheticCollisionSample({ mode = 'secp256k1', curveId = 'toy-15', getRandomValues } = {}) {
+  const fill = getRandomValues || ((buf) => globalThis.crypto.getRandomValues(buf));
+  const randMod = (modulus, min = 1n) => {
+    const byteLen = Math.max(4, Math.ceil(modulus.toString(2).length / 8));
+    const buf = new Uint8Array(byteLen);
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      fill(buf);
+      const candidate = BigInt(`0x${bytesToHex(buf)}`) % modulus;
+      if (candidate >= min) return candidate;
+    }
+    return min;
+  };
+
+  if (mode === 'toy') {
+    const curve = getToyCurve(curveId);
+    const d = randMod(curve.n, 2n);
+    const bT = randMod(curve.n, 1n);
+    let bH = randMod(curve.n, 1n);
+    if (bH === bT) bH = mod(bT + 1n, curve.n) || 1n;
+    const aH = randMod(curve.n, 1n);
+    const aT = mod(aH + (bH - bT) * d, curve.n);
+    const pt = toyMul(d, curve.G, curve.p);
+    return {
+      mode: 'toy',
+      curveId: curve.id,
+      targetX: pt.x.toString(),
+      targetY: pt.y.toString(),
+      aT: aT.toString(),
+      bT: bT.toString(),
+      aH: aH.toString(),
+      bH: bH.toString(),
+    };
+  }
+
+  const d = randMod(SECP256K1_ORDER, 2n);
+  const bT = randMod(SECP256K1_ORDER, 1n);
+  let bH = randMod(SECP256K1_ORDER, 1n);
+  if (bH === bT) bH = mod(bT + 1n, SECP256K1_ORDER) || 1n;
+  const aH = randMod(SECP256K1_ORDER, 1n);
+  const aT = mod(aH + (bH - bT) * d, SECP256K1_ORDER);
+  const pubBytes = BASE.multiply(d).toBytes(false);
+  const publicKeyHex = `0x${bytesToHex(pubBytes)}`;
+  const expectedAddress = eip55Checksum(keccak_256(pubBytes.slice(1)).slice(12));
+  return {
+    mode: 'secp256k1',
+    publicKeyHex,
+    expectedAddress,
+    aT: aT.toString(),
+    bT: bT.toString(),
+    aH: aH.toString(),
+    bH: bH.toString(),
+  };
+}
+
 export function eip55Checksum(addressBytes) {
   const lower = bytesToHex(addressBytes);
   const hash = bytesToHex(keccak_256(new TextEncoder().encode(lower)));
@@ -667,7 +998,13 @@ export function buildPostProcessingReport(run) {
       hare: run.hare || null,
     },
     solution: run.status === 'collision'
-      ? { scalarDecimal: run.scalarDecimal, scalarHex: run.scalarHex, verified: Boolean(run.verified), congruence: run.congruence || null }
+      ? {
+          scalarDecimal: run.scalarDecimal,
+          scalarHex: run.scalarHex,
+          verified: Boolean(run.verified),
+          congruence: run.congruence || null,
+          finalStep: run.finalStep || null,
+        }
       : null,
     nextAction: meta.nextAction,
   };

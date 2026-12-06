@@ -2,11 +2,9 @@ import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { normalizeZ } from '@noble/curves/abstract/curve.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import {
-  SECP256K1_ORDER,
-  formatPrivateKeyHex,
+  executeCollisionFinalStep,
   getToyCurve,
   initSecpPoint,
-  solveLinearCongruence,
   stepSecpRho,
   stepToyRho,
   toyAdd,
@@ -15,7 +13,6 @@ import {
 } from './rho-core.js';
 
 const Point = secp256k1.Point;
-const BASE = Point.BASE;
 const PROGRESS_INTERVAL_MS = 80;
 
 let stopRequested = false;
@@ -64,7 +61,7 @@ function serializeToyState(point, a, b) {
   return { isZero: false, xHex: point.x.toString(), yHex: point.y.toString(), aHex: a.toString(), bHex: b.toString() };
 }
 
-function runSecp256k1({ runId, publicKeyHex, maxIterations, maxSeconds = null, startA, startB, chunkSize = 250 }) {
+function runSecp256k1({ runId, publicKeyHex, expectedAddress = '', maxIterations, maxSeconds = null, startA, startB, chunkSize = 250 }) {
   const cleanHex = String(publicKeyHex).replace(/^0x/i, '').toLowerCase();
   const targetPoint = Point.fromBytes(hexToBytes(cleanHex));
   const a0 = BigInt(startA);
@@ -136,46 +133,43 @@ function runSecp256k1({ runId, publicKeyHex, maxIterations, maxSeconds = null, s
         bH = hStep2.b;
         branchCounts[hStep2.branch] += 1;
 
-        // Primary stopping condition: halt immediately on R_i = R_{2i} and compute
-        // the modular inverse without consuming the remaining iteration budget.
+        // Primary stopping condition: halt immediately on R_i = R_{2i}, execute the
+        // algebraic final step d = (a_t - a_h) * mod_inverse(b_h - b_t, N) mod N,
+        // and independently verify d * G = P_target (plus Keccak-256 address).
         if (tortoise.equals(hare)) {
-          const solved = solveLinearCongruence(aT, bT, aH, bH, SECP256K1_ORDER);
-          if (!solved.solvable) {
+          const finalStep = executeCollisionFinalStep({
+            mode: 'secp256k1',
+            aT,
+            bT,
+            aH,
+            bH,
+            publicKeyHex: `0x${cleanHex}`,
+            expectedAddress,
+          });
+          if (finalStep.status === 'degenerate') {
             postSnapshot('degenerate', {
               stopReason: 'EARLY_DEGENERATE',
-              reason: solved.reason,
-              congruence: {
-                aT: aT.toString(),
-                bT: bT.toString(),
-                aH: aH.toString(),
-                bH: bH.toString(),
-                da: solved.da.toString(),
-                db: solved.db.toString(),
-                order: SECP256K1_ORDER.toString(),
-              },
+              reason: finalStep.reason,
+              congruence: finalStep.congruence,
+              finalStep,
             });
             return;
           }
-          const verified = BASE.multiply(solved.scalar).equals(targetPoint);
-          if (!verified) {
-            postSnapshot('error', { stopReason: 'WORKER_ERROR', message: 'Collision congruence failed independent d × G = P verification.' });
+          if (!finalStep.verified) {
+            postSnapshot('error', {
+              stopReason: 'WORKER_ERROR',
+              message: finalStep.reason || 'Collision congruence failed independent d × G = P verification.',
+              finalStep,
+            });
             return;
           }
           postSnapshot('collision', {
             stopReason: 'EARLY_COLLISION',
-            scalarDecimal: solved.scalar.toString(),
-            scalarHex: formatPrivateKeyHex(solved.scalar),
+            scalarDecimal: finalStep.scalarDecimal,
+            scalarHex: finalStep.scalarHex,
             verified: true,
-            congruence: {
-              aT: aT.toString(),
-              bT: bT.toString(),
-              aH: aH.toString(),
-              bH: bH.toString(),
-              da: solved.da.toString(),
-              db: solved.db.toString(),
-              inverse: solved.inverse.toString(),
-              order: SECP256K1_ORDER.toString(),
-            },
+            congruence: finalStep.congruence,
+            finalStep,
           });
           return;
         }
@@ -292,47 +286,43 @@ function runToyCurve({ runId, curveId, secretScalar, maxIterations, maxSeconds =
         branchCounts[hStep1.branch] += 1;
         branchCounts[hStep2.branch] += 1;
 
-        // Primary stopping condition: halt immediately on R_i = R_{2i} and solve
-        // the modular inverse without consuming the remaining iteration budget.
+        // Primary stopping condition: halt immediately on R_i = R_{2i}, solve the
+        // modular inverse congruence, and independently verify d * G = P_target.
         if (toyEqual(tortoise, hare)) {
-          const solved = solveLinearCongruence(aT, bT, aH, bH, curve.n);
-          if (!solved.solvable) {
+          const finalStep = executeCollisionFinalStep({
+            mode: 'toy',
+            curveId: curve.id,
+            aT,
+            bT,
+            aH,
+            bH,
+            targetPoint,
+          });
+          if (finalStep.status === 'degenerate') {
             postSnapshot('degenerate', {
               stopReason: 'EARLY_DEGENERATE',
-              reason: solved.reason,
-              congruence: {
-                aT: aT.toString(),
-                bT: bT.toString(),
-                aH: aH.toString(),
-                bH: bH.toString(),
-                da: solved.da.toString(),
-                db: solved.db.toString(),
-                order: curve.n.toString(),
-              },
+              reason: finalStep.reason,
+              congruence: finalStep.congruence,
+              finalStep,
             });
             return;
           }
-          const verified = toyEqual(toyMul(solved.scalar, curve.G, curve.p), targetPoint);
-          if (!verified) {
-            postSnapshot('error', { stopReason: 'WORKER_ERROR', message: 'Collision congruence failed independent d × G = P verification.' });
+          if (!finalStep.verified) {
+            postSnapshot('error', {
+              stopReason: 'WORKER_ERROR',
+              message: finalStep.reason || 'Collision congruence failed independent d × G = P verification.',
+              finalStep,
+            });
             return;
           }
           postSnapshot('collision', {
             stopReason: 'EARLY_COLLISION',
-            scalarDecimal: solved.scalar.toString(),
-            scalarHex: `0x${solved.scalar.toString(16)}`,
+            scalarDecimal: finalStep.scalarDecimal,
+            scalarHex: finalStep.scalarHex,
             verified: true,
-            matchesSecret: solved.scalar === secret,
-            congruence: {
-              aT: aT.toString(),
-              bT: bT.toString(),
-              aH: aH.toString(),
-              bH: bH.toString(),
-              da: solved.da.toString(),
-              db: solved.db.toString(),
-              inverse: solved.inverse.toString(),
-              order: curve.n.toString(),
-            },
+            matchesSecret: BigInt(finalStep.scalarDecimal) === secret,
+            congruence: finalStep.congruence,
+            finalStep,
           });
           return;
         }
