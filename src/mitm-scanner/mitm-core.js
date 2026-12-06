@@ -1115,7 +1115,7 @@ export function evaluateMitmBudget({
 
 export function serializeCheckpoint(run, formSnapshot = {}) {
   const report = run?.postProcessing || (run ? buildMitmPostProcessingReport(run) : null);
-  return {
+  const checkpoint = {
     schema: 'seedlab-mitm-checkpoint-v2',
     savedAt: new Date().toISOString(),
     strategy: run?.strategy || formSnapshot.strategy || 'hybrid_low_bits',
@@ -1138,6 +1138,10 @@ export function serializeCheckpoint(run, formSnapshot = {}) {
     cumulativeKeysCovered: String(run?.totalKeysCovered || report?.keysCovered || '0'),
     cumulativeOps: run?.totalOpsExecuted ?? report?.opsCompleted ?? 0,
   };
+  if (formSnapshot.autoOffset && typeof formSnapshot.autoOffset === 'object') {
+    checkpoint.autoOffset = formSnapshot.autoOffset;
+  }
+  return checkpoint;
 }
 
 export function parseCheckpoint(rawJson) {
@@ -1185,7 +1189,26 @@ export function parseCheckpoint(rawJson) {
     maxSeconds: String(data.maxSeconds ?? ''),
     cumulativeWindows: Number(data.cumulativeWindows) || 0,
     cumulativeKeysCovered: String(data.cumulativeKeysCovered ?? '0'),
+    autoOffset: data.autoOffset && typeof data.autoOffset === 'object' ? data.autoOffset : null,
+    resumeWarning: checkpointResumeWarning(data),
   };
+}
+
+// A checkpoint written mid-window stores the window start, but a save made
+// after a hard stop stores the true resume cursor. Replaying a cursor with a
+// sparse stride (pure_mitm with S > B) would not reproduce the same offset
+// sequence, so say so instead of pretending the resume is seamless.
+function checkpointResumeWarning(data) {
+  const strategy = data.strategy;
+  const stride = String(data.strideOverride ?? '').trim();
+  if (strategy === 'pure_mitm' && stride !== '') {
+    const strideBig = (() => { try { return BigInt(stride.replace(/[,\s_]/g, '')); } catch { return null; } })();
+    const book = (() => { try { return BigInt(String(data.bookSize ?? '0')); } catch { return null; } })();
+    if (strideBig !== null && book !== null && strideBig > book) {
+      return `Sparse stride S = ${strideBig} > Book B = ${book}: resuming from this offset is not contiguous with the saved cursor.`;
+    }
+  }
+  return '';
 }
 
 export function buildMitmPostProcessingReport(run) {
