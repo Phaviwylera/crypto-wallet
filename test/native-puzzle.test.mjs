@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { buildNativeHuntArgs, nativeCampaignName, validateNativePuzzleRange } from '../scripts/native-puzzle-api.mjs';
 import { createNativePuzzleState, firstNativePuzzleChunk, formatNativePuzzleProgress, nativePuzzleProgressPercent, nativePuzzleRequest, nativePuzzleStatusMarkup, nextNativePuzzleChunk } from '../src/native-puzzle.js';
+
+test('main navigation includes a Scanner link to the native scanner panel', async () => {
+  const source = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  const scannerMarkup = await readFile(new URL('../src/native-puzzle.js', import.meta.url), 'utf8');
+  assert.match(source, /<a href="#native-puzzle">Scanner<\/a>/);
+  assert.match(scannerMarkup, /id="native-puzzle"/);
+});
 
 test('native puzzle chunks are inclusive, contiguous and keep their size', () => {
   const first = firstNativePuzzleChunk(71);
