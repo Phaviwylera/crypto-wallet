@@ -7,15 +7,24 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { mitmScannerSectionMarkup } from '../src/mitm-scanner/section.js';
 import {
+  CompactPointBook,
   MAX_BOOK_SIZE,
+  MAX_GIANT_STEPS,
   MAX_TIME_BUDGET_SECONDS,
+  MAX_TOTAL_BOOK_RAM_BYTES,
   buildMitmPostProcessingReport,
   buildSyntheticMitmTarget,
+  computeScalarRangeHex,
   eip55Checksum,
+  estimateCompactBookBytes,
   evaluateMitmBudget,
   formatMitmPostProcessingText,
+  nextWindowOffset,
+  parseBatchCandidates,
+  parseCheckpoint,
   parseSuffixHex,
   runMitmSync,
+  serializeCheckpoint,
   validateMitmOptions,
   verifyMitmMatch,
 } from '../src/mitm-scanner/mitm-core.js';
@@ -363,6 +372,210 @@ test('mitm-worker halts early on match, supports suffix & address-only sequentia
   assert.equal(res4.stopReason, 'HARD_STOP_TIME');
   assert.equal(res4.haltedEarly, true);
   assert.ok(res4.opsCompleted < 1_000_000);
+});
+
+test('v2 CompactPointBook handles duplicate 64-bit fingerprints losslessly and keeps RAM compact', () => {
+  const book = new CompactPointBook(32);
+  const dupFp = 0x123456789abcdef1n;
+  book.insert(dupFp, 7);
+  book.insert(dupFp, 19);
+  book.insert(dupFp, 31);
+  book.insertInfinity(0);
+
+  const visited = [];
+  const hit = book.findMatch(dupFp, (d1) => {
+    visited.push(d1);
+    return d1 === 19;
+  });
+  assert.equal(hit, 19);
+  assert.deepEqual(visited, [7, 19]);
+  assert.equal(book.findMatch(dupFp, () => false), -1);
+  assert.equal(book.infIndex, 0);
+
+  // 262,144 entries -> 524,288 slots * 12 bytes = 6 MiB (~24 B/entry, ~4x smaller than JS Map)
+  assert.equal(estimateCompactBookBytes(262_144), 524_288 * 12);
+  assert.equal(MAX_BOOK_SIZE, 4_194_304);
+  assert.equal(MAX_GIANT_STEPS, 50_000_000);
+
+  // Multi-worker RAM guard rejects exceeding 512 MiB
+  assert.throws(() => validateMitmOptions({ bookSize: 4_194_304, giantSteps: 1024, workers: 8 }));
+  assert.ok(estimateCompactBookBytes(1_048_576) * 4 <= MAX_TOTAL_BOOK_RAM_BYTES);
+});
+
+test('v2 hybrid_middle (prefix + suffix locked, middle wildcard) solves real secp256k1 targets', () => {
+  const prefix = 0x1a2b3c4d5e6fn;
+  const middleBits = 32;
+  const suffixHex = '0xbeef'; // 16 bits
+  const suffixVal = 0xbeefn;
+  const midSecret = 400n + 11n * 64n + 37n;
+  const fullKey = (prefix << BigInt(middleBits + 16)) + (midSecret << 16n) + suffixVal;
+  const target = pubAndAddr(fullKey);
+
+  const res = runMitmSync({
+    publicKeyHex: target.publicKeyHex,
+    expectedAddress: target.address,
+    strategy: 'hybrid_middle',
+    upperPrefix: `0x${prefix.toString(16)}`,
+    middleBits,
+    suffixHex,
+    startOffset: '400',
+    bookSize: 64,
+    giantSteps: 20,
+  });
+  assert.equal(res.status, 'match');
+  assert.equal(res.d, fullKey);
+  assert.equal(res.d1, 37n);
+  assert.equal(res.giantIndex, 11);
+  assert.equal(res.receipt.verified, true);
+  assert.equal(res.receipt.suffix.matched, true);
+
+  const opts = validateMitmOptions({
+    strategy: 'hybrid_middle',
+    upperPrefix: `0x${prefix.toString(16)}`,
+    middleBits,
+    suffixHex,
+    startOffset: '400',
+    bookSize: 64,
+    giantSteps: 20,
+  });
+  const range = computeScalarRangeHex(opts);
+  assert.ok(fullKey >= range.minScalar && fullKey <= range.maxScalar);
+  assert.equal(range.minHex.length, 66);
+  assert.equal(range.maxHex.length, 66);
+});
+
+test('v2 batch candidates, bidirectional offsets, and JSON checkpoints round-trip cleanly', () => {
+  const suffixes = parseBatchCandidates('0xAAAA, 0xbeef\n0xaaaa; 0x1234', 'suffix');
+  assert.deepEqual(suffixes.map((s) => s.hex), ['0xaaaa', '0xbeef', '0x1234']);
+
+  const prefixes = parseBatchCandidates('0x0, 0x1, 0, 0xff', 'prefix', { maxValue: 0xffffn });
+  assert.deepEqual(prefixes.map((p) => p.hex), ['0x0', '0x1', '0xff']);
+
+  // Forward offsets
+  assert.equal(nextWindowOffset({ centerOffset: 100n, windowSpan: 50n, stepIndex: 0, direction: 'forward', maxSpace: 500n }), 100n);
+  assert.equal(nextWindowOffset({ centerOffset: 100n, windowSpan: 50n, stepIndex: 2, direction: 'forward', maxSpace: 500n }), 200n);
+
+  // Bidirectional offsets around center=60, span=50, max=250 -> 60, 10, 110, 160, 210, null (never negative!)
+  const bidir = [];
+  for (let i = 0; i < 6; i += 1) {
+    bidir.push(nextWindowOffset({ centerOffset: 60n, windowSpan: 50n, stepIndex: i, direction: 'bidirectional', maxSpace: 250n }));
+  }
+  assert.deepEqual(bidir, [60n, 10n, 110n, 160n, 210n, null]);
+
+  // Checkpoint serialization & validation
+  const cp = serializeCheckpoint(
+    {
+      strategy: 'hybrid_suffix',
+      targetAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf',
+      targetPubKey: '',
+      suffixHex: '0xdead',
+      bookSize: 16384,
+      giantSteps: 32768,
+      stride: '16384',
+      startOffset: '0',
+      currentOffset: '0',
+      nextResumeOffset: '536870912',
+      workers: 2,
+      direction: 'bidirectional',
+      windowsCompleted: 1,
+      totalKeysCovered: '536870912',
+      totalOpsExecuted: 49152,
+      status: 'exhausted',
+      effectiveSpaceBits: 240,
+    },
+    { autoWindows: '10', batchList: '0xdead, 0xbeef' },
+  );
+  const parsed = parseCheckpoint(JSON.stringify(cp));
+  assert.equal(parsed.strategy, 'hybrid_suffix');
+  assert.equal(parsed.startOffset, '536870912');
+  assert.equal(parsed.direction, 'bidirectional');
+  assert.equal(parsed.workers, '2');
+  assert.equal(parsed.autoWindows, '10');
+  assert.equal(parsed.cumulativeWindows, 1);
+  assert.throws(() => parseCheckpoint('{"strategy":"nope"}'));
+});
+
+test('v2 mitm-worker supports build_book caching, load_book broadcast, parallel meet_slice, and far-edge proof', async () => {
+  let resolveDone;
+  const postMessage = (msg) => {
+    if (msg.type !== 'progress' && resolveDone) resolveDone(msg);
+  };
+  if (!globalThis.self || typeof globalThis.self.onmessage !== 'function') {
+    globalThis.self = { postMessage };
+    await import('../src/mitm-scanner/mitm-worker.js');
+  } else {
+    globalThis.self.postMessage = postMessage;
+  }
+
+  // Clear any prior cached book
+  await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'clear_book' } });
+  });
+
+  // 1. Build Book once with shareBook: true
+  const built = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'build_book', runId: 101, jobId: 1, bookSize: 128, shareBook: true, chunkSize: 64 } });
+  });
+  assert.equal(built.type, 'book_ready');
+  assert.equal(built.reused, false);
+  assert.ok(built.keys instanceof BigUint64Array);
+  assert.ok(built.vals instanceof Uint32Array);
+
+  // 2. Calling build_book again with same bookSize reuses cached Book in 0 ops!
+  const reused = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'build_book', runId: 102, jobId: 2, bookSize: 128, shareBook: false } });
+  });
+  assert.equal(reused.type, 'book_ready');
+  assert.equal(reused.reused, true);
+
+  // 3. Reload cloned arrays via load_book and recover a far-edge secret in slice #2 [64..128)
+  const opts = validateMitmOptions({
+    strategy: 'hybrid_low_bits',
+    lastBits: 64,
+    upperPrefix: '0xcafebabe',
+    startOffset: '0',
+    bookSize: 128,
+    giantSteps: 128,
+  });
+  const farTarget = buildSyntheticMitmTarget(opts, { preferFarEdge: true });
+  const expectedD = (0xcafebaben << 64n) + BigInt(farTarget.sampleD1) + BigInt(farTarget.sampleD2);
+
+  await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'clear_book' } });
+  });
+  const loaded = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({
+      data: { type: 'load_book', runId: 103, workerIndex: 1, bookSize: 128, keys: built.keys.slice(), vals: built.vals.slice(), infIndex: built.infIndex },
+    });
+  });
+  assert.equal(loaded.type, 'book_loaded');
+
+  // Slice 0 [0..64) should miss cleanly
+  const rawOpts = { strategy: 'hybrid_low_bits', lastBits: 64, upperPrefix: '0xcafebabe', startOffset: '0', bookSize: 128, giantSteps: 128 };
+  const s0 = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({
+      data: { type: 'meet_slice', runId: 103, jobId: 3, workerIndex: 0, publicKeyHex: farTarget.publicKeyHex, expectedAddress: farTarget.address, options: rawOpts, sliceStart: 0, sliceCount: 64, chunkSize: 32 },
+    });
+  });
+  assert.equal(s0.type, 'exhausted');
+
+  // Slice 1 [64..128) MUST recover the exact hidden secret!
+  const s1 = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({
+      data: { type: 'meet_slice', runId: 103, jobId: 4, workerIndex: 1, publicKeyHex: farTarget.publicKeyHex, expectedAddress: farTarget.address, options: rawOpts, sliceStart: 64, sliceCount: 64, chunkSize: 32 },
+    });
+  });
+  assert.equal(s1.type, 'match');
+  assert.equal(s1.scalarDecimal, expectedD.toString());
+  assert.equal(s1.verified, true);
+  assert.equal(s1.receipt.verified, true);
 });
 
 test('production Node server serves the MITM scanner page when built', async () => {
