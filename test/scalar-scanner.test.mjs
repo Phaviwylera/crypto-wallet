@@ -12,8 +12,10 @@ import {
   TOY_CURVES,
   birthdayProbabilityDisplay,
   buildPostProcessingReport,
+  buildSyntheticCollisionSample,
   estimateCollisionDistribution,
   evaluateBudgetStatus,
+  executeCollisionFinalStep,
   formatCountCompact,
   formatDuration,
   formatLongEta,
@@ -22,6 +24,7 @@ import {
   initSecpPoint,
   modInverse,
   parseEthereumAddress,
+  parseScalarInput,
   parseSecp256k1PublicKey,
   runToyRhoSync,
   solveLinearCongruence,
@@ -255,6 +258,90 @@ test('modular inverse and linear congruence solve valid collisions and flag dege
   assert.match(degenerate.reason, /Degenerate collision/);
 });
 
+test('executeCollisionFinalStep verifies Stop -> Calculate -> Verify on secp256k1 and toy curves', () => {
+  assert.equal(parseScalarInput('1,234_567', 'a'), 1234567n);
+  assert.equal(parseScalarInput('0x12d687', 'a'), 1234567n);
+  assert.throws(() => parseScalarInput('', 'a'));
+  assert.throws(() => parseScalarInput('not-a-number', 'a'));
+  assert.throws(() => parseScalarInput('0', 'a', { allowZero: false }));
+  assert.throws(() => parseScalarInput(SECP256K1_ORDER.toString(), 'a', { modulus: SECP256K1_ORDER }));
+
+  // Full 256-bit secp256k1 algebraic finish-line round trip via ephemeral sample
+  const secpSample = buildSyntheticCollisionSample({ mode: 'secp256k1' });
+  const secpOk = executeCollisionFinalStep(secpSample);
+  assert.equal(secpOk.status, 'verified');
+  assert.equal(secpOk.verified, true);
+  assert.equal(secpOk.collisionConfirmed, true);
+  assert.equal(secpOk.matchesTargetPoint, true);
+  assert.equal(secpOk.matchesTargetAddress, true);
+  assert.equal(secpOk.congruence.inverseVerified, true);
+  assert.equal(secpOk.congruence.congruenceVerified, true);
+  assert.equal(secpOk.steps.stop.passed, true);
+  assert.equal(secpOk.steps.calculate.passed, true);
+  assert.equal(secpOk.steps.verify.passed, true);
+  assert.equal(secpOk.derivedPublicKeyUncompressed, secpSample.publicKeyHex);
+  assert.equal(secpOk.derivedAddress, secpSample.expectedAddress);
+
+  // Compute-only mode without target pubkey/address flags pending verification
+  const secpComputed = executeCollisionFinalStep({
+    mode: 'secp256k1',
+    aT: secpSample.aT,
+    bT: secpSample.bT,
+    aH: secpSample.aH,
+    bH: secpSample.bH,
+  });
+  assert.equal(secpComputed.status, 'computed');
+  assert.equal(secpComputed.verified, false);
+  assert.equal(secpComputed.scalarDecimal, secpOk.scalarDecimal);
+  assert.equal(secpComputed.steps.verify.skipped, true);
+
+  // Wrong target address or non-colliding coefficients fail verification honestly
+  const secpBadAddr = executeCollisionFinalStep({
+    ...secpSample,
+    expectedAddress: '0x0000000000000000000000000000000000000001',
+  });
+  assert.equal(secpBadAddr.status, 'mismatch');
+  assert.equal(secpBadAddr.verified, false);
+  assert.equal(secpBadAddr.matchesTargetAddress, false);
+
+  const secpDegen = executeCollisionFinalStep({
+    ...secpSample,
+    bH: secpSample.bT,
+  });
+  assert.equal(secpDegen.status, 'degenerate');
+  assert.equal(secpDegen.verified, false);
+  assert.equal(secpDegen.steps.verify.skipped, true);
+
+  // Toy curve round trip & mismatch
+  const toySample = buildSyntheticCollisionSample({ mode: 'toy', curveId: 'toy-15' });
+  const toyOk = executeCollisionFinalStep({
+    mode: 'toy',
+    curveId: toySample.curveId,
+    targetPoint: { x: toySample.targetX, y: toySample.targetY },
+    aT: toySample.aT,
+    bT: toySample.bT,
+    aH: toySample.aH,
+    bH: toySample.bH,
+  });
+  assert.equal(toyOk.status, 'verified');
+  assert.equal(toyOk.verified, true);
+  assert.equal(toyOk.collisionConfirmed, true);
+  assert.equal(toyOk.matchesTargetPoint, true);
+
+  const toyMismatch = executeCollisionFinalStep({
+    mode: 'toy',
+    curveId: toySample.curveId,
+    targetPoint: { x: toySample.targetX, y: toySample.targetY },
+    aT: String((BigInt(toySample.aT) + 1n) % 17107n),
+    bT: toySample.bT,
+    aH: toySample.aH,
+    bH: toySample.bH,
+  });
+  assert.equal(toyMismatch.status, 'mismatch');
+  assert.equal(toyMismatch.verified, false);
+  assert.equal(toyMismatch.collisionConfirmed, false);
+});
+
 test('stepSecpRho preserves invariant R = a*G + b*P across all branches including infinity', () => {
   const G = secp256k1.Point.BASE;
   const d = 424242n;
@@ -325,6 +412,11 @@ test('rho-worker halts early on toy collision, enforces iteration cap, and enfor
   assert.equal(toyResult.haltedEarly, true);
   assert.ok(toyResult.iteration < 500, `expected early halt inside first chunk, got ${toyResult.iteration}`);
   assert.equal(toyResult.iterationsSaved, 2_000_000 - toyResult.iteration);
+  assert.equal(toyResult.finalStep?.status, 'verified');
+  assert.equal(toyResult.finalStep?.collisionConfirmed, true);
+  assert.equal(toyResult.finalStep?.congruence.inverseVerified, true);
+  assert.equal(toyResult.finalStep?.congruence.congruenceVerified, true);
+  assert.equal(toyResult.finalStep?.matchesTargetPoint, true);
   assert.ok(toyResult.elapsedMs > 0);
 
   // Small secp256k1 run must hit timeout honestly and NEVER emit a fake scalar like 10000000.

@@ -13,8 +13,10 @@ import {
   TOY_CURVES,
   birthdayProbabilityDisplay,
   buildPostProcessingReport,
+  buildSyntheticCollisionSample,
   eip55Checksum,
   evaluateBudgetStatus,
+  executeCollisionFinalStep,
   formatCompactHex,
   formatCountCompact,
   formatDuration,
@@ -28,6 +30,7 @@ import {
 
 const TABS = [
   ['scanner', 'Scanner'],
+  ['solver', 'Collision solver'],
   ['ranges', 'Ranges & targets'],
   ['results', 'Results'],
 ];
@@ -47,8 +50,22 @@ const state = {
   startB: '0',
   advancedOpen: false,
   formError: '',
-  run: null, // { id, status, mode, curveLabel, targetLabel, targetAddress, targetPubKey, order, iteration, maxIterations, elapsedMs, ratePerSec, branchCounts, tortoise, hare, scalarDecimal, scalarHex, verified, congruence, reason, message, startedAtWall }
+  run: null, // { id, status, mode, curveLabel, targetLabel, targetAddress, targetPubKey, order, iteration, maxIterations, elapsedMs, ratePerSec, branchCounts, tortoise, hare, scalarDecimal, scalarHex, verified, congruence, finalStep, reason, message, startedAtWall }
   history: [],
+  solver: {
+    mode: 'secp256k1',
+    curveId: 'toy-15',
+    publicKeyHex: '',
+    expectedAddress: '',
+    targetX: '',
+    targetY: '',
+    aT: '',
+    bT: '',
+    aH: '',
+    bH: '',
+    error: '',
+    receipt: null,
+  },
 };
 
 let activeWorker = null;
@@ -536,6 +553,160 @@ function walkerTelemetryMarkup(run) {
   </div>`;
 }
 
+function finalStepReceiptMarkup(receipt, { context = 'live' } = {}) {
+  if (!receipt) return '';
+  const { stop, calculate, verify } = receipt.steps;
+  const c = receipt.congruence;
+  const stepBadge = (ok, skipped = false) => skipped
+    ? '<span class="mon-badge amber">PENDING TARGET</span>'
+    : ok
+      ? '<span class="mon-badge lime">PASS</span>'
+      : '<span class="mon-badge red">FAIL</span>';
+
+  const derivedHtml = receipt.mode === 'secp256k1'
+    ? (receipt.derivedAddress
+        ? `<div class="kv-row"><div><label>Reconstructed d · G (compressed)</label><code>${esc(receipt.derivedPublicKeyCompressed)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedPublicKeyCompressed)}">Copy</button></div>
+           <div class="kv-row"><div><label>Reconstructed d · G (uncompressed)</label><code>${esc(receipt.derivedPublicKeyUncompressed)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedPublicKeyUncompressed)}">Copy</button></div>
+           <div class="kv-row"><div><label>Derived EIP-55 address · Keccak-256(X‖Y)[12:]</label><code>${esc(receipt.derivedAddress)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedAddress)}">Copy</button></div>`
+        : '')
+    : (receipt.derivedPoint
+        ? `<div class="kv-row"><div><label>Reconstructed toy point d · G</label><code>(${esc(receipt.derivedPoint.x)}, ${esc(receipt.derivedPoint.y)})</code></div></div>`
+        : '');
+
+  return `<div class="finishline-card" id="${context === 'live' ? 'live-finishline' : 'solver-receipt'}" data-status="${esc(receipt.status)}">
+    <div class="finishline-head">
+      <div>
+        <label>ALGEBRAIC FINISH-LINE EXECUTION · ${esc(receipt.curveLabel.toUpperCase())}</label>
+        <h4>${receipt.verified ? 'All 3 steps verified — Stop → Calculate → Verify (d · G = P_target)' : receipt.status === 'degenerate' ? 'Halted on degenerate collision — bₕ ≡ bₜ (mod N)' : receipt.status === 'mismatch' ? 'Verification mismatch — d · G ≠ P_target' : 'Scalar computed — supply P_target to verify d · G = P_target'}</h4>
+      </div>
+      <div class="button-row">
+        ${context === 'live' ? `<button class="button small ghost" type="button" data-action="inspect-in-solver">Inspect in solver →</button>` : `<button class="button small" type="button" data-action="export-solver-receipt">Export receipt JSON</button>`}
+      </div>
+    </div>
+    <ol class="finishline-steps">
+      <li class="${stop.passed ? 'ok' : 'fail'}">
+        <div class="fl-step-head"><b>1. STOP — Halt immediately on Rᵢ = R₂ᵢ</b>${stepBadge(stop.passed, stop.collisionConfirmed === null && context !== 'live')}</div>
+        <p>${esc(stop.detail)}</p>
+        <div class="fl-eq"><code>aₜ = ${esc(formatCompactHex(c.aT, 18, 12))}</code> · <code>bₜ = ${esc(formatCompactHex(c.bT, 18, 12))}</code> · <code>aₕ = ${esc(formatCompactHex(c.aH, 18, 12))}</code> · <code>bₕ = ${esc(formatCompactHex(c.bH, 18, 12))}</code></div>
+      </li>
+      <li class="${calculate.passed ? 'ok' : 'fail'}">
+        <div class="fl-step-head"><b>2. CALCULATE — d = (aₜ − aₕ) · mod_inverse(bₕ − bₜ, N) mod N</b>${stepBadge(calculate.passed)}</div>
+        ${calculate.passed ? `
+          <div class="kv-grid">
+            <div class="kv-row"><div><label>Δa = (aₜ − aₕ) mod N</label><code>${esc(c.da)}</code></div></div>
+            <div class="kv-row"><div><label>Δb = (bₕ − bₜ) mod N</label><code>${esc(c.db)}</code></div></div>
+            <div class="kv-row"><div><label>Δb⁻¹ = mod_inverse(Δb, N) · check Δb·Δb⁻¹ ≡ 1 (mod N): ${c.inverseVerified ? 'TRUE' : 'FALSE'}</label><code>${esc(c.inverse)}</code></div></div>
+            <div class="kv-row"><div><label>Private scalar d (decimal) · check aₜ+bₜ·d ≡ aₕ+bₕ·d (mod N): ${c.congruenceVerified ? 'TRUE' : 'FALSE'}</label><code>${esc(receipt.scalarDecimal)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.scalarDecimal)}">Copy</button></div>
+            <div class="kv-row"><div><label>${receipt.mode === 'secp256k1' ? '32-byte hex private key (sensitive — do not share)' : 'Hex scalar'}</label><code>${esc(receipt.scalarHex)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.scalarHex)}">Copy</button></div>
+          </div>
+        ` : `<p>${esc(calculate.reason || receipt.reason)}</p>`}
+      </li>
+      <li class="${verify.passed ? 'ok' : verify.skipped ? 'pending' : 'fail'}">
+        <div class="fl-step-head"><b>3. VERIFY — Reconstruct d · G and confirm equality with P_target</b>${stepBadge(verify.passed, verify.skipped)}</div>
+        <p>${esc(verify.detail)}</p>
+        ${derivedHtml ? `<div class="kv-grid">${derivedHtml}</div>` : ''}
+      </li>
+    </ol>
+  </div>`;
+}
+
+function solverTabMarkup() {
+  const s = state.solver;
+  const isToy = s.mode === 'toy';
+  const targetInputs = isToy
+    ? `<div class="field">
+        <label for="sv-curve">Toy prime-order curve</label>
+        <select id="sv-curve">
+          ${TOY_CURVES.map((c) => `<option value="${esc(c.id)}" ${c.id === s.curveId ? 'selected' : ''}>${esc(c.label)} · p = ${c.p.toString()}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="sv-tx">Target point P.x (optional)</label>
+          <input id="sv-tx" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.targetX)}">
+        </div>
+        <div class="field">
+          <label for="sv-ty">Target point P.y (optional)</label>
+          <input id="sv-ty" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.targetY)}">
+        </div>
+      </div>`
+    : `<div class="field">
+        <label for="sv-pubkey">Target secp256k1 public key P_target (optional for calculate, required for d·G = P check)</label>
+        <input id="sv-pubkey" type="text" spellcheck="false" autocomplete="off" placeholder="0x04… (65 bytes) or 0x02/0x03… (33 bytes)" value="${esc(s.publicKeyHex)}">
+      </div>
+      <div class="field">
+        <label for="sv-addr">Expected Ethereum address (optional)</label>
+        <input id="sv-addr" type="text" spellcheck="false" autocomplete="off" placeholder="0x…" value="${esc(s.expectedAddress)}">
+      </div>`;
+
+  return `<div class="grid" role="tabpanel" aria-labelledby="tab-solver">
+    <section class="panel">
+      <div class="panel-head">
+        <div><h3>Finish-line collision solver</h3><p>Manually execute or test <code>d = (aₜ − aₕ) · (bₕ − bₜ)⁻¹ mod N</code> and <code>d · G = P_target</code>.</p></div>
+        <span class="panel-tag">STOP · SOLVE · VERIFY</span>
+      </div>
+      <div class="panel-body">
+        <div class="modes" role="radiogroup" aria-label="Solver curve mode">
+          <label class="mode ${!isToy ? 'active' : ''}">
+            <input type="radio" name="solver-mode" value="secp256k1" ${!isToy ? 'checked' : ''}>
+            <span><b>secp256k1 (256-bit)</b><small>N = 0xffffffff…d0364141 + Keccak-256 address check.</small></span>
+          </label>
+          <label class="mode ${isToy ? 'active' : ''}">
+            <input type="radio" name="solver-mode" value="toy" ${isToy ? 'checked' : ''}>
+            <span><b>Toy prime-order curve</b><small>11–19 bit y² = x³ + 7 (mod p) verification.</small></span>
+          </label>
+        </div>
+        <div class="preset-row" style="margin-bottom:14px">
+          <button class="preset-pill" type="button" data-action="solver-synthetic">Load ephemeral synthetic collision</button>
+          <button class="preset-pill" type="button" data-action="solver-from-run" ${state.run?.tortoise || state.run?.congruence ? '' : 'disabled'}>Load from last scan</button>
+          <button class="preset-pill" type="button" data-action="solver-clear">Clear</button>
+        </div>
+        ${targetInputs}
+        <div class="field-row">
+          <div class="field">
+            <label for="sv-at">Tortoise aₜ (Rᵢ = aₜ·G + bₜ·P)</label>
+            <input id="sv-at" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.aT)}">
+          </div>
+          <div class="field">
+            <label for="sv-bt">Tortoise bₜ</label>
+            <input id="sv-bt" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.bT)}">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="sv-ah">Hare aₕ (R₂ᵢ = aₕ·G + bₕ·P)</label>
+            <input id="sv-ah" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.aH)}">
+          </div>
+          <div class="field">
+            <label for="sv-bh">Hare bₕ</label>
+            <input id="sv-bh" type="text" spellcheck="false" autocomplete="off" placeholder="decimal or 0x…" value="${esc(s.bH)}">
+          </div>
+        </div>
+        ${s.error ? `<div class="notice error" role="alert" style="margin-bottom:12px"><span>!</span><span>${esc(s.error)}</span></div>` : ''}
+        <div class="button-row">
+          <button class="button primary" id="sv-run" type="button" data-action="solver-execute">Execute final step &amp; verify ↗</button>
+        </div>
+        <small style="display:block;margin-top:10px;color:var(--muted);line-height:1.45">When a live scan collides, the Web Worker already runs this exact function automatically the instant <code>Rᵢ = R₂ᵢ</code> without waiting for the timer or iteration cap. Use this tab to audit the math offline or test an ephemeral 256-bit <code>secp256k1</code> collision pair in milliseconds.</small>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <div><h3>Algebraic proof &amp; verification receipt</h3><p>Extended Euclidean modular inverse + independent <code>d · G = P_target</code> reconstruction.</p></div>
+        <span class="panel-tag">${s.receipt ? esc(s.receipt.status.toUpperCase()) : 'READY'}</span>
+      </div>
+      <div class="panel-body">
+        ${s.receipt ? finalStepReceiptMarkup(s.receipt, { context: 'solver' }) : `<div class="empty">
+          <div>
+            <div class="empty-icon">d</div>
+            <h3>Ready to execute the finish-line algebra</h3>
+            <p>Click <strong>Load ephemeral synthetic collision</strong> to generate a random local collision pair <code>(aₜ, bₜ, aₕ, bₕ)</code> on 256-bit <code>secp256k1</code> (or a toy curve) and watch all three steps — <strong>Stop → Calculate → Verify</strong> — pass end to end, or paste your own coefficients on the left.</p>
+          </div>
+        </div>`}
+      </div>
+    </section>
+  </div>`;
+}
+
 function outcomeMarkup(run) {
   if (!run) {
     return `${stoppingAndBudgetMarkup(null)}
@@ -569,14 +740,14 @@ function outcomeMarkup(run) {
       </div>
       <button class="button small" type="button" data-action="export-current">Export JSON</button>
     </div>
-    <div class="solved-card">
+    ${run.finalStep ? finalStepReceiptMarkup(run.finalStep, { context: 'live' }) : `<div class="solved-card">
       <h4>${run.mode === 'toy' ? 'Solved toy-curve scalar (synthetic demo)' : 'Verified private scalar (sensitive — do not share)'}</h4>
       <div class="kv-grid">
         <div class="kv-row"><div><label>Decimal scalar (d)</label><code>${esc(run.scalarDecimal)}</code></div><button class="button small ghost" type="button" data-copy="${esc(run.scalarDecimal)}">Copy</button></div>
         <div class="kv-row"><div><label>${run.mode === 'secp256k1' ? '32-byte hex private key' : 'Hex scalar'}</label><code>${esc(run.scalarHex)}</code></div><button class="button small ghost" type="button" data-copy="${esc(run.scalarHex)}">Copy</button></div>
         <div class="kv-row"><div><label>Congruence · d ≡ (aₜ − aₕ)·(bₕ − bₜ)⁻¹ (mod n)</label><code>Δa = ${esc(c.da)} · Δb = ${esc(c.db)} · Δb⁻¹ = ${esc(c.inverse)} (mod ${esc(c.order)})</code></div></div>
       </div>
-    </div>`;
+    </div>`}`;
   } else if (run.status === 'degenerate') {
     bannerHtml = `<div class="outcome-banner degenerate">
       <div>
@@ -879,7 +1050,7 @@ function render() {
     <div class="tabs" role="tablist" aria-label="Scalar scanner views">
       ${TABS.map(([id, label]) => `<button class="tab-button ${state.tab === id ? 'active' : ''}" id="tab-${id}" type="button" role="tab" aria-selected="${state.tab === id}" data-scalar-tab="${id}">${label}${id === 'results' && state.history.length ? `<span class="tab-count">${state.history.length}</span>` : ''}</button>`).join('')}
     </div>
-    ${state.tab === 'scanner' ? scannerTabMarkup(validation) : state.tab === 'ranges' ? rangesTabMarkup(validation) : resultsTabMarkup()}
+    ${state.tab === 'scanner' ? scannerTabMarkup(validation) : state.tab === 'solver' ? solverTabMarkup() : state.tab === 'ranges' ? rangesTabMarkup(validation) : resultsTabMarkup()}
     <footer class="footer">
       <span>SEEDLAB SCALAR SCANNER · FLOYD'S POLLARD'S RHO</span>
       <span>100% browser-local · No hardcoded targets · No balance checks</span>
@@ -1208,6 +1379,9 @@ function startScan() {
       state.run.scalarHex = data.scalarHex || null;
       state.run.verified = Boolean(data.verified);
       state.run.congruence = data.congruence || null;
+      state.run.finalStep = data.finalStep || null;
+      state.run.targetPoint = data.targetPoint || state.run.targetPoint || null;
+      state.run.curveId = data.curveId || state.run.curveId || null;
       state.run.reason = data.reason || '';
       state.run.message = data.message || '';
       state.run.postProcessing = buildPostProcessingReport(state.run);
@@ -1246,6 +1420,7 @@ function startScan() {
         runId,
         mode: 'secp256k1',
         publicKeyHex: validation.checked.publicKey.uncompressedHex,
+        expectedAddress: validation.checked.effectiveAddress,
         maxIterations: options.maxIterations,
         maxSeconds: options.maxSeconds,
         startA: options.startA.toString(),
@@ -1322,11 +1497,49 @@ app?.addEventListener('input', (event) => {
   } else if (target.id === 'start-b') {
     state.startB = target.value;
     state.formError = '';
+  } else if (target.id === 'sv-pubkey') {
+    state.solver.publicKeyHex = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-addr') {
+    state.solver.expectedAddress = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-tx') {
+    state.solver.targetX = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-ty') {
+    state.solver.targetY = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-at') {
+    state.solver.aT = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-bt') {
+    state.solver.bT = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-ah') {
+    state.solver.aH = target.value;
+    state.solver.error = '';
+  } else if (target.id === 'sv-bh') {
+    state.solver.bH = target.value;
+    state.solver.error = '';
   }
 });
 
 app?.addEventListener('change', (event) => {
   const target = event.target;
+  if (target.name === 'solver-mode') {
+    state.solver.mode = target.value === 'toy' ? 'toy' : 'secp256k1';
+    state.solver.error = '';
+    state.solver.receipt = null;
+    render();
+    return;
+  }
+  if (target.id === 'sv-curve') {
+    state.solver.curveId = target.value;
+    state.solver.error = '';
+    state.solver.receipt = null;
+    render();
+    return;
+  }
   if (target.name === 'curve-mode' && !isRunning()) {
     state.mode = target.value === 'toy' ? 'toy' : 'secp256k1';
     state.formError = '';
@@ -1447,6 +1660,103 @@ app?.addEventListener('click', (event) => {
   } else if (action === 'clear-history') {
     state.history = [];
     render();
+  } else if (action === 'solver-execute') {
+    const s = state.solver;
+    s.error = '';
+    try {
+      const targetPoint = s.mode === 'toy' && (s.targetX.trim() || s.targetY.trim())
+        ? { x: s.targetX, y: s.targetY }
+        : null;
+      s.receipt = executeCollisionFinalStep({
+        mode: s.mode,
+        curveId: s.curveId,
+        publicKeyHex: s.publicKeyHex,
+        expectedAddress: s.expectedAddress,
+        targetPoint,
+        aT: s.aT,
+        bT: s.bT,
+        aH: s.aH,
+        bH: s.bH,
+      });
+    } catch (error) {
+      s.receipt = null;
+      s.error = error?.message ?? String(error);
+    }
+    render();
+  } else if (action === 'solver-synthetic') {
+    if (!globalThis.crypto?.getRandomValues) {
+      toast('Secure browser randomness is unavailable in this context.', true);
+      return;
+    }
+    const sample = buildSyntheticCollisionSample({ mode: state.solver.mode, curveId: state.solver.curveId });
+    state.solver.error = '';
+    state.solver.aT = sample.aT;
+    state.solver.bT = sample.bT;
+    state.solver.aH = sample.aH;
+    state.solver.bH = sample.bH;
+    if (sample.mode === 'toy') {
+      state.solver.curveId = sample.curveId;
+      state.solver.targetX = sample.targetX;
+      state.solver.targetY = sample.targetY;
+      state.solver.receipt = executeCollisionFinalStep({
+        mode: 'toy',
+        curveId: sample.curveId,
+        targetPoint: { x: sample.targetX, y: sample.targetY },
+        aT: sample.aT,
+        bT: sample.bT,
+        aH: sample.aH,
+        bH: sample.bH,
+      });
+    } else {
+      state.solver.publicKeyHex = sample.publicKeyHex;
+      state.solver.expectedAddress = sample.expectedAddress;
+      state.solver.receipt = executeCollisionFinalStep({
+        mode: 'secp256k1',
+        publicKeyHex: sample.publicKeyHex,
+        expectedAddress: sample.expectedAddress,
+        aT: sample.aT,
+        bT: sample.bT,
+        aH: sample.aH,
+        bH: sample.bH,
+      });
+    }
+    render();
+    toast('Generated ephemeral synthetic collision & verified all 3 finish-line steps.');
+  } else if (action === 'solver-from-run' || action === 'inspect-in-solver') {
+    const r = state.run;
+    if (!r) return;
+    const c = r.congruence;
+    state.solver.mode = r.mode;
+    state.solver.error = '';
+    if (r.mode === 'toy') {
+      state.solver.curveId = r.curveId || state.toyCurveId;
+      state.solver.targetX = r.targetPoint?.x || r.finalStep?.targetPoint?.x || '';
+      state.solver.targetY = r.targetPoint?.y || r.finalStep?.targetPoint?.y || '';
+    } else {
+      state.solver.publicKeyHex = r.targetPubKey || '';
+      state.solver.expectedAddress = r.targetAddress || '';
+    }
+    state.solver.aT = c?.aT ?? r.tortoise?.aHex ?? '';
+    state.solver.bT = c?.bT ?? r.tortoise?.bHex ?? '';
+    state.solver.aH = c?.aH ?? r.hare?.aHex ?? '';
+    state.solver.bH = c?.bH ?? r.hare?.bHex ?? '';
+    state.solver.receipt = r.finalStep || null;
+    state.tab = 'solver';
+    render();
+  } else if (action === 'solver-clear') {
+    state.solver.publicKeyHex = '';
+    state.solver.expectedAddress = '';
+    state.solver.targetX = '';
+    state.solver.targetY = '';
+    state.solver.aT = '';
+    state.solver.bT = '';
+    state.solver.aH = '';
+    state.solver.bH = '';
+    state.solver.error = '';
+    state.solver.receipt = null;
+    render();
+  } else if (action === 'export-solver-receipt' && state.solver.receipt) {
+    downloadJson('pollard-rho-finishline-receipt.json', { exportedAt: new Date().toISOString(), ...state.solver.receipt });
   }
 });
 

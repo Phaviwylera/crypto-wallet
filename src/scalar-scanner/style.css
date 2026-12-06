@@ -1158,6 +1158,113 @@ tr:last-child td {
 .mon-badge.cyan { background: #102530; border-color: #21576c; color: var(--cyan); }
 .mon-badge.lime { background: #1f2e16; border-color: #4b7029; color: var(--lime); }
 .mon-badge.amber { background: #2d2413; border-color: #634d23; color: var(--amber); }
+.mon-badge.red { background: #2d1717; border-color: #703333; color: var(--red); }
+
+/* 3-step algebraic finish-line receipt */
+.finishline-card {
+  background: var(--panel-2);
+  border: 1px solid #355427;
+  border-left: 3px solid var(--lime);
+  border-radius: 10px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.finishline-card[data-status="degenerate"],
+.finishline-card[data-status="computed"] {
+  border-color: #5a4722;
+  border-left-color: var(--amber);
+}
+
+.finishline-card[data-status="mismatch"] {
+  border-color: #6b2f2f;
+  border-left-color: var(--red);
+}
+
+.finishline-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.finishline-head label {
+  display: block;
+  font: 700 8.5px var(--mono);
+  letter-spacing: 0.9px;
+  color: var(--lime);
+  margin-bottom: 2px;
+}
+
+.finishline-card[data-status="degenerate"] .finishline-head label,
+.finishline-card[data-status="computed"] .finishline-head label { color: var(--amber); }
+.finishline-card[data-status="mismatch"] .finishline-head label { color: var(--red); }
+
+.finishline-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #eef5fc;
+}
+
+.finishline-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.finishline-steps > li {
+  background: #091119;
+  border: 1px solid #1b2836;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.finishline-steps > li.ok { border-color: #294622; }
+.finishline-steps > li.fail { border-color: #5e2c2c; }
+.finishline-steps > li.pending { border-color: #4f3f1e; }
+
+.fl-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fl-step-head b {
+  font: 600 11px var(--mono);
+  color: #e6eff8;
+}
+
+.finishline-steps > li > p {
+  margin: 0;
+  font-size: 11px;
+  color: #a9bac9;
+  line-height: 1.45;
+}
+
+.fl-eq {
+  font: 500 10px var(--mono);
+  color: #8fa6ba;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fl-eq code {
+  color: var(--cyan);
+}
 
 .stage-strip {
   display: flex;
