@@ -36,42 +36,70 @@ export {
 const Point = secp256k1.Point;
 const BASE = Point.BASE;
 
-export const DEFAULT_BOOK_SIZE = 4_096;
-export const DEFAULT_GIANT_STEPS = 4_096;
-export const MAX_BOOK_SIZE = 500_000;
-export const MAX_GIANT_STEPS = 5_000_000;
+export const DEFAULT_BOOK_SIZE = 16_384;
+export const DEFAULT_GIANT_STEPS = 16_384;
+export const MAX_BOOK_SIZE = 4_194_304; // 2^22 entries (~96 MB compact typed-array table)
+export const MAX_GIANT_STEPS = 50_000_000;
+export const MAX_WORKERS = 16;
+export const MAX_AUTO_WINDOWS = 1_000;
+export const MAX_BATCH_CANDIDATES = 128;
+export const MAX_TOTAL_BOOK_RAM_BYTES = 512 * 1024 * 1024; // 512 MiB browser safety guard
 export const DEFAULT_LAST_BITS = 64;
 export const MAX_SUFFIX_BITS = 248;
-export const BYTES_PER_BOOK_ENTRY = 96; // Conservative JS Map<string, number> overhead estimate
+export const EMPTY_SLOT = 0xffffffff;
+const SLOT_BYTES = 12; // 8-byte BigUint64Array fingerprint + 4-byte Uint32Array d1 index
+const MAX_LOAD_FACTOR = 0.6;
+const FP_X_MASK = 0x7fffffffffffffffn; // 63 bits of affine x + 1 bit y parity = 64 bits
 
-export const BOOK_PRESETS = [1_024, 4_096, 16_384, 65_536, 262_144];
-export const GIANT_PRESETS = [1_024, 4_096, 16_384, 65_536, 262_144];
+export const BOOK_PRESETS = [16_384, 65_536, 262_144, 524_288, 1_048_576, 2_097_152];
+export const GIANT_PRESETS = [16_384, 65_536, 262_144, 1_048_576, 4_194_304, 16_777_216];
 export const LAST_BITS_PRESETS = [16, 24, 32, 48, 64, 128];
+export const AUTO_WINDOW_PRESETS = [
+  { value: 1, label: '1× (single)' },
+  { value: 5, label: '5×' },
+  { value: 10, label: '10×' },
+  { value: 50, label: '50×' },
+  { value: 0, label: 'Auto ∞' },
+];
+export const WINDOW_PRESETS = [
+  { id: '24b', label: '2²⁴ (16.8M)', bookSize: 4_096, giantSteps: 4_096 },
+  { id: '28b', label: '2²⁸ (268M)', bookSize: 16_384, giantSteps: 16_384 },
+  { id: '32b', label: '2³² (4.29B)', bookSize: 65_536, giantSteps: 65_536 },
+  { id: '36b', label: '2³⁶ (68.7B)', bookSize: 262_144, giantSteps: 262_144 },
+  { id: '40b', label: '2⁴⁰ (1.10T)', bookSize: 1_048_576, giantSteps: 1_048_576 },
+  { id: '44b', label: '2⁴⁴ (17.6T)', bookSize: 2_097_152, giantSteps: 8_388_608 },
+];
 
 export const MITM_STRATEGIES = [
   {
     id: 'hybrid_low_bits',
     shortLabel: 'Hybrid · Last k bits',
-    title: 'Hybrid Attack — Targeted Last-64-Bit Window (d mod 2ᵏ)',
-    summary: 'Fix an assumed upper (256 − k)-bit prefix (default 0x0) and sweep a bounded sub-window inside the last k bits (default 64) using O(√W) Meet-in-the-Middle.',
+    title: 'Hybrid Attack — Targeted Last-k-Bit Window (prefix fixed)',
+    summary: 'Locks an assumed upper (256 − k)-bit prefix (default 0x0, or a batch list of prefixes) and sweeps a real sub-window inside the lower k bits via O(√W) Meet-in-the-Middle.',
   },
   {
     id: 'hybrid_suffix',
     shortLabel: 'Hybrid · Known suffix',
     title: 'Hybrid Attack — Known Hex Suffix Reduction (d = high·2ˢ + suffix)',
-    summary: 'Subtract suffix·G from P_target and multiply by (2ˢ)⁻¹ mod N so the effective key length drops by s bits, then solve high via MITM.',
+    summary: 'Subtracts suffix·G from P_target and multiplies by (2ˢ)⁻¹ mod N so the effective key length drops by s bits. Supports batch suffix lists against one cached Book.',
+  },
+  {
+    id: 'hybrid_middle',
+    shortLabel: 'Hybrid · Middle bits',
+    title: 'Hybrid Attack — Prefix + Suffix Locked (Middle Wildcard)',
+    summary: 'Locks BOTH known upper prefix bits AND known lower hex suffix bits: d = (prefix << (m+s)) + (mid << s) + suffix. Solves the middle m-bit window via O(√W) MITM.',
   },
   {
     id: 'pure_mitm',
     shortLabel: 'Pure MITM · d₁ + d₂',
     title: 'Meet-in-the-Middle Split (d = base + d₁ + j·B)',
-    summary: 'Build the Book R₁ = d₁·G (0 ≤ d₁ < B), then sweep R_target = P_target − (base + j·B)·G checking for exact point matches with O(√W) ops.',
+    summary: 'Builds the compact typed-array Book R₁ = d₁·G (0 ≤ d₁ < B), then sweeps R_target = P_target − (base + j·B)·G across multiple CPU workers with O(√W) ops.',
   },
   {
     id: 'hybrid_seq_addr',
     shortLabel: 'Sequential range',
     title: 'Direct Sequential Range Scan (supports address-only)',
-    summary: 'Walk d = base + i one scalar at a time checking P_target or Keccak-256 address directly when no public key is exposed (O(W) ops, O(1) RAM).',
+    summary: 'Walks d = base + i one scalar at a time checking P_target or Keccak-256 address directly when no public key is exposed (O(W) ops, O(1) RAM, multi-worker).',
   },
 ];
 
@@ -109,32 +137,128 @@ export const COMPLEXITY_MATRIX = [
     bruteForce: '2⁶³ avg',
     rhoOps: '≈ 2³²·³ (O(1) RAM)',
     mitmOps: '2³² + 2³² (~8.6B ops)',
-    mitmRam: '~140 GB (packed) / DP',
-    feasibility: 'GPU/cluster feasible; browser tests a sub-window',
+    mitmRam: '~100 GB (packed) / DP',
+    feasibility: 'GPU/cluster feasible; browser sweeps sub-windows',
   },
   {
-    scenario: 'Last 32 bits unknown (224-bit prefix fixed)',
+    scenario: '40-bit window (1M × 1M compact Book)',
+    effectiveBits: 40,
+    bruteForce: '549.8B avg',
+    rhoOps: '≈ 1.3M ops',
+    mitmOps: '1.05M + 1.05M (2.1M ops)',
+    mitmRam: '24 MB typed array',
+    feasibility: '~10–50s in browser (multi-worker)',
+  },
+  {
+    scenario: '36-bit window (262K × 262K)',
+    effectiveBits: 36,
+    bruteForce: '34.4B avg',
+    rhoOps: '≈ 328K ops',
+    mitmOps: '262K + 262K (524K ops)',
+    mitmRam: '6 MB typed array',
+    feasibility: '~3–12s in browser (68.72B keys proven)',
+  },
+  {
+    scenario: '32-bit window (65K × 65K)',
     effectiveBits: 32,
-    bruteForce: '2³¹ avg',
-    rhoOps: '≈ 2¹⁶·³ (~82K ops)',
-    mitmOps: '65,536 + 65,536',
-    mitmRam: '~6 MB JS Map',
-    feasibility: 'Seconds in browser MITM',
-  },
-  {
-    scenario: 'Default browser window (4,096 × 4,096)',
-    effectiveBits: 24,
-    bruteForce: '8.4M avg',
-    rhoOps: '≈ 5,134',
-    mitmOps: '4,096 + 4,096 (8,192 ops)',
-    mitmRam: '~0.4 MB JS Map',
-    feasibility: 'Sub-second in browser (16.78M keys covered)',
+    bruteForce: '2.15B avg',
+    rhoOps: '≈ 82K ops',
+    mitmOps: '65,536 + 65,536 (131K ops)',
+    mitmRam: '1.5 MB typed array',
+    feasibility: '~1–3s in browser (4.29B keys proven)',
   },
 ];
 
 function mod(value, modulus) {
   const r = value % modulus;
   return r >= 0n ? r : r + modulus;
+}
+
+export function nextPowerOfTwo(n) {
+  let p = 16;
+  const target = Math.max(16, Math.ceil(n));
+  while (p < target) p *= 2;
+  return p;
+}
+
+export function compactBookCapacity(bookSize) {
+  const s = Math.max(0, Math.floor(Number(bookSize) || 0));
+  if (s === 0) return 0;
+  return nextPowerOfTwo(Math.ceil(s / MAX_LOAD_FACTOR));
+}
+
+export function estimateCompactBookBytes(bookSize) {
+  return compactBookCapacity(bookSize) * SLOT_BYTES;
+}
+
+// Backward-compatible alias reflecting the compact typed-array open-addressing table.
+export function estimateBookMemoryBytes(bookSize) {
+  return estimateCompactBookBytes(bookSize);
+}
+
+// 64-bit affine point fingerprint: low 63 bits of x + 1-bit y parity.
+// Stored losslessly (duplicate fingerprints are kept in consecutive linear-probe slots)
+// and every candidate hit is verified with full 256-bit secp256k1 d * G == P_target.
+export function pointFingerprint64(affinePoint) {
+  return ((affinePoint.x & FP_X_MASK) << 1n) | (affinePoint.y & 1n);
+}
+
+export class CompactPointBook {
+  constructor(bookSize, backing = null) {
+    if (backing) {
+      this.bookSize = backing.bookSize;
+      this.capacity = backing.keys.length;
+      this.mask = this.capacity - 1;
+      this.maskBig = BigInt(this.mask);
+      this.keys = backing.keys;
+      this.vals = backing.vals;
+      this.infIndex = backing.infIndex ?? -1;
+      this.count = backing.count ?? backing.bookSize;
+      return;
+    }
+    this.bookSize = Math.max(1, Math.floor(bookSize));
+    this.capacity = compactBookCapacity(this.bookSize);
+    this.mask = this.capacity - 1;
+    this.maskBig = BigInt(this.mask);
+    this.keys = new BigUint64Array(this.capacity);
+    this.vals = new Uint32Array(this.capacity);
+    this.vals.fill(EMPTY_SLOT);
+    this.infIndex = -1;
+    this.count = 0;
+  }
+
+  insertInfinity(d1) {
+    if (this.infIndex === -1) this.infIndex = d1;
+    this.count += 1;
+  }
+
+  insert(fingerprint, d1) {
+    let slot = Number(fingerprint & this.maskBig);
+    const { vals, keys, mask } = this;
+    while (vals[slot] !== EMPTY_SLOT) {
+      slot = (slot + 1) & mask;
+    }
+    keys[slot] = fingerprint;
+    vals[slot] = d1;
+    this.count += 1;
+  }
+
+  // Invokes visitor(d1) for every stored entry sharing the 64-bit fingerprint.
+  // Stops early and returns the matched d1 if visitor returns true.
+  findMatch(fingerprint, visitor) {
+    let slot = Number(fingerprint & this.maskBig);
+    const { vals, keys, mask } = this;
+    while (true) {
+      const val = vals[slot];
+      if (val === EMPTY_SLOT) return -1;
+      if (keys[slot] === fingerprint && visitor(val)) return val;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  get byteLength() {
+    return this.keys.byteLength + this.vals.byteLength;
+  }
 }
 
 export function pointKeyFromAffine(point) {
@@ -186,8 +310,39 @@ export function parseSuffixHex(raw) {
   };
 }
 
-export function estimateBookMemoryBytes(bookSize) {
-  return Math.max(0, Number(bookSize) || 0) * BYTES_PER_BOOK_ENTRY;
+export function parseBatchCandidates(rawText, kind, { maxValue = null, primaryValue = '' } = {}) {
+  const raw = String(rawText ?? '').trim();
+  const tokens = raw
+    ? raw.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+    : [];
+  const list = tokens.length ? tokens : (String(primaryValue ?? '').trim() ? [String(primaryValue).trim()] : []);
+  if (list.length > MAX_BATCH_CANDIDATES) {
+    throw new Error(`Batch list supports at most ${MAX_BATCH_CANDIDATES} entries per campaign.`);
+  }
+  if (kind === 'suffix') {
+    const seen = new Set();
+    const out = [];
+    for (const token of list) {
+      const parsed = parseSuffixHex(token);
+      if (!seen.has(parsed.hex)) {
+        seen.add(parsed.hex);
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+  // prefix
+  const seen = new Set();
+  const out = [];
+  for (const token of list) {
+    const val = parseNonNegativeBigInt(token, `Prefix candidate "${token}"`, { defaultZero: true, maxValue });
+    const key = val.toString();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ value: val, hex: `0x${val.toString(16)}` });
+    }
+  }
+  return out;
 }
 
 export function formatBytes(bytes) {
@@ -200,10 +355,12 @@ export function formatBytes(bytes) {
 
 export function formatBigIntCompact(value) {
   const v = BigInt(value);
-  if (v <= 999_999_999_999n) return Number(v).toLocaleString('en-US');
-  const s = v.toString();
+  const abs = v < 0n ? -v : v;
+  const sign = v < 0n ? '-' : '';
+  if (abs <= 999_999_999_999n) return `${sign}${Number(abs).toLocaleString('en-US')}`;
+  const s = abs.toString();
   const lead = `${s[0]}.${s.slice(1, 3)}`;
-  return `~${lead}e+${s.length - 1}`;
+  return `${sign}~${lead}e+${s.length - 1}`;
 }
 
 export function pow2Display(bits) {
@@ -215,16 +372,92 @@ export function pow2Display(bits) {
   return `2^${b} (≈ ${mant.toFixed(2)}×10^${exp})`;
 }
 
+// Computes exact inclusive 256-bit hex bounds [minHex, maxHex] tested for a given validated window.
+export function computeScalarRangeHex(options, offsetOverride = null) {
+  const off = offsetOverride !== null ? BigInt(offsetOverride) : options.startOffset;
+  const count = options.strategy === 'hybrid_seq_addr'
+    ? BigInt(options.giantSteps)
+    : BigInt(options.bookSize) + (BigInt(options.giantSteps) - 1n) * options.stride;
+  const lastDelta = count > 0n ? count - 1n : 0n;
+
+  let minD;
+  let maxD;
+  if (options.strategy === 'hybrid_suffix') {
+    const s = BigInt(options.suffix.bits);
+    minD = mod((off << s) + options.suffix.value, SECP256K1_ORDER);
+    maxD = mod(((off + lastDelta) << s) + options.suffix.value, SECP256K1_ORDER);
+  } else if (options.strategy === 'hybrid_middle') {
+    const s = BigInt(options.suffix.bits);
+    const m = BigInt(options.middleBits);
+    const baseHigh = (options.upperPrefix << m) + off;
+    minD = mod((baseHigh << s) + options.suffix.value, SECP256K1_ORDER);
+    maxD = mod(((baseHigh + lastDelta) << s) + options.suffix.value, SECP256K1_ORDER);
+  } else if (options.strategy === 'hybrid_low_bits' || options.strategy === 'hybrid_seq_addr') {
+    const base = (options.upperPrefix << BigInt(options.lastBits)) + off;
+    minD = mod(base, SECP256K1_ORDER);
+    maxD = mod(base + lastDelta, SECP256K1_ORDER);
+  } else {
+    minD = mod(off, SECP256K1_ORDER);
+    maxD = mod(off + lastDelta, SECP256K1_ORDER);
+  }
+  return {
+    minScalar: minD,
+    maxScalar: maxD,
+    minHex: formatPrivateKeyHex(minD),
+    maxHex: formatPrivateKeyHex(maxD),
+  };
+}
+
+// Generates the next non-overlapping window offset for forward or bidirectional sweeps.
+export function nextWindowOffset({ centerOffset, windowSpan, stepIndex, direction = 'forward', maxSpace = SECP256K1_ORDER }) {
+  const center = BigInt(centerOffset);
+  const span = BigInt(windowSpan);
+  const limit = BigInt(maxSpace);
+  if (span <= 0n) return null;
+
+  if (direction !== 'bidirectional') {
+    const next = center + BigInt(stepIndex) * span;
+    return next < limit ? next : null;
+  }
+
+  // Alternating: 0 -> center, then -1, +1, -2, +2, ... skipping out-of-bounds sides.
+  if (stepIndex === 0) return center < limit ? center : null;
+  let emitted = 0;
+  let radius = 1n;
+  while (emitted < stepIndex) {
+    const left = center - radius * span;
+    const right = center + radius * span;
+    const hasLeft = left >= 0n && left < limit;
+    const hasRight = right >= 0n && right < limit;
+    if (!hasLeft && !hasRight) return null;
+    if (hasLeft) {
+      emitted += 1;
+      if (emitted === stepIndex) return left;
+    }
+    if (hasRight) {
+      emitted += 1;
+      if (emitted === stepIndex) return right;
+    }
+    radius += 1n;
+  }
+  return null;
+}
+
 export function validateMitmOptions({
   strategy = 'hybrid_low_bits',
   bookSize = DEFAULT_BOOK_SIZE,
   giantSteps = DEFAULT_GIANT_STEPS,
   maxSeconds = '',
   lastBits = DEFAULT_LAST_BITS,
+  middleBits = 32,
   upperPrefix = '0',
   startOffset = '0',
   suffixHex = '0xaaaa',
   strideOverride = '',
+  workers = 1,
+  autoWindows = 1,
+  direction = 'forward',
+  batchList = '',
 }) {
   const validStrategies = new Set(MITM_STRATEGIES.map((s) => s.id));
   if (!validStrategies.has(strategy)) {
@@ -233,7 +466,7 @@ export function validateMitmOptions({
 
   const parseIntBounded = (raw, label, min, max) => {
     const clean = String(raw ?? '').trim().replace(/[,\s_]/g, '');
-    if (!/^\d+$/.test(clean)) throw new Error(`${label} must be a whole positive integer.`);
+    if (!/^\d+$/.test(clean)) throw new Error(`${label} must be a whole integer.`);
     const n = Number(clean);
     if (!Number.isSafeInteger(n) || n < min || n > max) {
       throw new Error(`${label} must be between ${min.toLocaleString('en-US')} and ${max.toLocaleString('en-US')}.`);
@@ -247,6 +480,10 @@ export function validateMitmOptions({
     parsedMaxSeconds = parseIntBounded(secStr, 'Time budget (seconds)', 1, MAX_TIME_BUDGET_SECONDS);
   }
 
+  const workerCount = parseIntBounded(workers, 'Parallel workers', 1, MAX_WORKERS);
+  const autoWinClean = String(autoWindows ?? '1').trim().replace(/[,\s_]/g, '');
+  const parsedAutoWindows = autoWinClean === '0' ? 0 : parseIntBounded(autoWinClean, 'Auto-advance windows', 1, MAX_AUTO_WINDOWS);
+  const dir = direction === 'bidirectional' ? 'bidirectional' : 'forward';
   const offset = parseNonNegativeBigInt(startOffset, 'Start offset', { defaultZero: true, maxValue: SECP256K1_ORDER - 1n });
 
   if (strategy === 'hybrid_seq_addr') {
@@ -254,21 +491,34 @@ export function validateMitmOptions({
     const bits = parseIntBounded(lastBits, 'Target low-bit width', 4, 256);
     const maxPrefix = bits === 256 ? 0n : (1n << BigInt(256 - bits)) - 1n;
     const prefix = parseNonNegativeBigInt(upperPrefix, 'Upper prefix', { defaultZero: true, maxValue: maxPrefix });
+    const fullLowSpace = 1n << BigInt(bits);
+    if (offset >= fullLowSpace) {
+      throw new Error(`Start offset must be strictly less than 2^${bits}.`);
+    }
     const anchor = mod((prefix << BigInt(bits)) + offset, SECP256K1_ORDER);
+    const prefixCandidates = parseBatchCandidates(batchList, 'prefix', { maxValue: maxPrefix, primaryValue: `0x${prefix.toString(16)}` });
     return {
       strategy,
       bookSize: 0,
       giantSteps: totalSteps,
       stride: 1n,
       maxSeconds: parsedMaxSeconds,
+      workers: workerCount,
+      autoWindows: parsedAutoWindows,
+      direction: dir,
       lastBits: bits,
+      middleBits: null,
       upperPrefix: prefix,
       startOffset: offset,
       anchorScalar: anchor,
       suffix: null,
+      batchCandidates: prefixCandidates,
       windowWidth: BigInt(totalSteps),
+      windowSpan: BigInt(totalSteps),
+      maxOffsetSpace: fullLowSpace,
       totalOpsBudget: totalSteps,
       estimatedMemoryBytes: 0,
+      totalWorkerMemoryBytes: 0,
       effectiveSpaceBits: bits,
       isStrideContiguous: true,
     };
@@ -276,6 +526,13 @@ export function validateMitmOptions({
 
   const parsedBook = parseIntBounded(bookSize, 'Book size (d₁ entries)', 1, MAX_BOOK_SIZE);
   const parsedGiant = parseIntBounded(giantSteps, 'Giant steps (d₂ checks)', 1, MAX_GIANT_STEPS);
+  const perWorkerBytes = estimateCompactBookBytes(parsedBook);
+  const totalWorkerMemoryBytes = perWorkerBytes * workerCount;
+  if (totalWorkerMemoryBytes > MAX_TOTAL_BOOK_RAM_BYTES) {
+    throw new Error(
+      `Estimated Book RAM (${formatBytes(perWorkerBytes)} × ${workerCount} workers = ${formatBytes(totalWorkerMemoryBytes)}) exceeds the ${formatBytes(MAX_TOTAL_BOOK_RAM_BYTES)} browser safety cap. Lower Book size or worker count.`,
+    );
+  }
 
   let stride = BigInt(parsedBook);
   const strideClean = String(strideOverride ?? '').trim().replace(/[,\s_]/g, '');
@@ -285,8 +542,8 @@ export function validateMitmOptions({
   }
   const isStrideContiguous = stride <= BigInt(parsedBook);
   const windowWidth = BigInt(parsedBook) * BigInt(parsedGiant);
+  const windowSpan = stride * BigInt(parsedGiant);
   const totalOpsBudget = parsedBook + parsedGiant;
-  const estimatedMemoryBytes = estimateBookMemoryBytes(parsedBook);
 
   if (strategy === 'hybrid_low_bits') {
     const bits = parseIntBounded(lastBits, 'Last-k-bits width', 4, 256);
@@ -297,20 +554,29 @@ export function validateMitmOptions({
       throw new Error(`Start offset must be strictly less than 2^${bits}.`);
     }
     const baseScalar = mod((prefix << BigInt(bits)) + offset, SECP256K1_ORDER);
+    const prefixCandidates = parseBatchCandidates(batchList, 'prefix', { maxValue: maxPrefix, primaryValue: `0x${prefix.toString(16)}` });
     return {
       strategy,
       bookSize: parsedBook,
       giantSteps: parsedGiant,
       stride: BigInt(parsedBook),
       maxSeconds: parsedMaxSeconds,
+      workers: workerCount,
+      autoWindows: parsedAutoWindows,
+      direction: dir,
       lastBits: bits,
+      middleBits: null,
       upperPrefix: prefix,
       startOffset: offset,
       anchorScalar: baseScalar,
       suffix: null,
+      batchCandidates: prefixCandidates,
       windowWidth,
+      windowSpan,
+      maxOffsetSpace: fullLowSpace,
       totalOpsBudget,
-      estimatedMemoryBytes,
+      estimatedMemoryBytes: perWorkerBytes,
+      totalWorkerMemoryBytes,
       effectiveSpaceBits: bits,
       isStrideContiguous: true,
     };
@@ -318,9 +584,11 @@ export function validateMitmOptions({
 
   if (strategy === 'hybrid_suffix') {
     const suffix = parseSuffixHex(suffixHex);
-    const maxHigh = (1n << BigInt(suffix.reducedKeyBits)) - 1n;
+    const suffixCandidates = parseBatchCandidates(batchList, 'suffix', { primaryValue: suffix.hex });
+    const activeSuffix = suffixCandidates[0] || suffix;
+    const maxHigh = (1n << BigInt(activeSuffix.reducedKeyBits)) - 1n;
     if (offset > maxHigh) {
-      throw new Error(`High-part start offset exceeds 2^${suffix.reducedKeyBits} − 1.`);
+      throw new Error(`High-part start offset exceeds 2^${activeSuffix.reducedKeyBits} − 1.`);
     }
     return {
       strategy,
@@ -328,15 +596,64 @@ export function validateMitmOptions({
       giantSteps: parsedGiant,
       stride: BigInt(parsedBook),
       maxSeconds: parsedMaxSeconds,
+      workers: workerCount,
+      autoWindows: parsedAutoWindows,
+      direction: dir,
       lastBits: null,
+      middleBits: null,
       upperPrefix: 0n,
       startOffset: offset,
       anchorScalar: offset,
-      suffix,
+      suffix: activeSuffix,
+      batchCandidates: suffixCandidates,
       windowWidth,
+      windowSpan,
+      maxOffsetSpace: 1n << BigInt(activeSuffix.reducedKeyBits),
       totalOpsBudget,
-      estimatedMemoryBytes,
-      effectiveSpaceBits: suffix.reducedKeyBits,
+      estimatedMemoryBytes: perWorkerBytes,
+      totalWorkerMemoryBytes,
+      effectiveSpaceBits: activeSuffix.reducedKeyBits,
+      isStrideContiguous: true,
+    };
+  }
+
+  if (strategy === 'hybrid_middle') {
+    const suffix = parseSuffixHex(suffixHex);
+    const maxMid = 256 - suffix.bits;
+    if (maxMid < 4) throw new Error('Suffix is too long to leave at least 4 unknown middle bits.');
+    const mBits = parseIntBounded(middleBits, 'Middle unknown bits', 4, maxMid);
+    const prefixBits = 256 - mBits - suffix.bits;
+    const maxPrefix = prefixBits === 0 ? 0n : (1n << BigInt(prefixBits)) - 1n;
+    const prefix = parseNonNegativeBigInt(upperPrefix, 'Known upper prefix', { defaultZero: true, maxValue: maxPrefix });
+    const midSpace = 1n << BigInt(mBits);
+    if (offset >= midSpace) {
+      throw new Error(`Middle start offset must be strictly less than 2^${mBits}.`);
+    }
+    const baseHigh = (prefix << BigInt(mBits)) + offset;
+    const prefixCandidates = parseBatchCandidates(batchList, 'prefix', { maxValue: maxPrefix, primaryValue: `0x${prefix.toString(16)}` });
+    return {
+      strategy,
+      bookSize: parsedBook,
+      giantSteps: parsedGiant,
+      stride: BigInt(parsedBook),
+      maxSeconds: parsedMaxSeconds,
+      workers: workerCount,
+      autoWindows: parsedAutoWindows,
+      direction: dir,
+      lastBits: null,
+      middleBits: mBits,
+      upperPrefix: prefix,
+      startOffset: offset,
+      anchorScalar: baseHigh,
+      suffix,
+      batchCandidates: prefixCandidates,
+      windowWidth,
+      windowSpan,
+      maxOffsetSpace: midSpace,
+      totalOpsBudget,
+      estimatedMemoryBytes: perWorkerBytes,
+      totalWorkerMemoryBytes,
+      effectiveSpaceBits: mBits,
       isStrideContiguous: true,
     };
   }
@@ -348,14 +665,22 @@ export function validateMitmOptions({
     giantSteps: parsedGiant,
     stride,
     maxSeconds: parsedMaxSeconds,
+    workers: workerCount,
+    autoWindows: parsedAutoWindows,
+    direction: dir,
     lastBits: 256,
+    middleBits: null,
     upperPrefix: 0n,
     startOffset: offset,
     anchorScalar: offset,
     suffix: null,
+    batchCandidates: [],
     windowWidth,
+    windowSpan,
+    maxOffsetSpace: SECP256K1_ORDER,
     totalOpsBudget,
-    estimatedMemoryBytes,
+    estimatedMemoryBytes: perWorkerBytes,
+    totalWorkerMemoryBytes,
     effectiveSpaceBits: 256,
     isStrideContiguous,
   };
@@ -369,21 +694,25 @@ export function scalarMulSecp(scalar) {
 
 // Reconstructs the shifted MITM target point so that solving:
 //   reducedScalar = d1 + j * stride   (with R1 = d1*G == P_reduced - (j*stride)*G)
-// directly yields the true secp256k1 private key d.
+// directly yields the true 256-bit secp256k1 private key d.
 export function deriveReducedTarget(targetPoint, options) {
-  if (options.strategy === 'hybrid_suffix') {
+  if (options.strategy === 'hybrid_suffix' || options.strategy === 'hybrid_middle') {
     const { bits, value } = options.suffix;
     const shiftFactor = mod(1n << BigInt(bits), SECP256K1_ORDER);
     const invShift = modInverse(shiftFactor, SECP256K1_ORDER);
     if (invShift === null) throw new Error('Suffix shift is not invertible mod secp256k1 order.');
     const withoutSuffix = value === 0n ? targetPoint : targetPoint.subtract(BASE.multiply(value));
     const highTarget = withoutSuffix.is0() ? Point.ZERO : withoutSuffix.multiply(invShift);
-    const shifted = options.startOffset === 0n ? highTarget : highTarget.subtract(scalarMulSecp(options.startOffset));
+    const baseHigh = options.strategy === 'hybrid_middle'
+      ? (options.upperPrefix << BigInt(options.middleBits)) + options.startOffset
+      : options.startOffset;
+    const shifted = baseHigh === 0n ? highTarget : highTarget.subtract(scalarMulSecp(baseHigh));
     return {
       reducedPoint: shifted,
+      baseForVerify: baseHigh,
       invShift,
       recombine: (d1, d2) => {
-        const high = options.startOffset + BigInt(d1) + BigInt(d2);
+        const high = baseHigh + BigInt(d1) + BigInt(d2);
         return mod((high << BigInt(bits)) + value, SECP256K1_ORDER);
       },
     };
@@ -392,12 +721,13 @@ export function deriveReducedTarget(targetPoint, options) {
   const shifted = anchor === 0n ? targetPoint : targetPoint.subtract(scalarMulSecp(anchor));
   return {
     reducedPoint: shifted,
+    baseForVerify: anchor,
     invShift: 1n,
     recombine: (d1, d2) => mod(anchor + BigInt(d1) + BigInt(d2), SECP256K1_ORDER),
   };
 }
 
-// Synchronous MITM solver used by unit tests and tiny local verification checks.
+// Synchronous real secp256k1 MITM solver using CompactPointBook + normalizeZ batching.
 export function runMitmSync({ publicKeyHex, expectedAddress = '', ...rawOpts }) {
   const pub = parseSecp256k1PublicKey(publicKeyHex);
   if (!pub.valid) throw new Error(pub.reason);
@@ -423,61 +753,96 @@ export function runMitmSync({ publicKeyHex, expectedAddress = '', ...rawOpts }) 
     return { status: 'exhausted', bookBuilt: 0, giantChecked: options.giantSteps };
   }
 
-  const { reducedPoint, recombine } = deriveReducedTarget(targetPoint, options);
-  const book = new Map();
+  const { reducedPoint, baseForVerify, recombine } = deriveReducedTarget(targetPoint, options);
+  const book = new CompactPointBook(options.bookSize);
   let baby = Point.ZERO;
-  const batch = [];
+  const batchPts = [];
+  const batchIdx = [];
   const flushBaby = () => {
-    const nonZeroIdx = [];
+    if (!batchPts.length) return;
+    const normed = normalizeZ(Point, batchPts);
+    for (let k = 0; k < normed.length; k += 1) {
+      book.insert(pointFingerprint64(normed[k]), batchIdx[k]);
+    }
+    batchPts.length = 0;
+    batchIdx.length = 0;
+  };
+
+  for (let d1 = 0; d1 < options.bookSize; d1 += 1) {
+    if (baby.is0()) {
+      book.insertInfinity(d1);
+    } else {
+      batchPts.push(baby);
+      batchIdx.push(d1);
+      if (batchPts.length >= 512) flushBaby();
+    }
+    baby = baby.add(BASE);
+  }
+  flushBaby();
+
+  const giantStepPt = scalarMulSecp(options.stride);
+  let cur = reducedPoint;
+  const gBatchSize = 512;
+  for (let jBase = 0; jBase < options.giantSteps; jBase += gBatchSize) {
+    const count = Math.min(gBatchSize, options.giantSteps - jBase);
     const nonZeroPts = [];
-    for (let k = 0; k < batch.length; k += 1) {
-      if (batch[k].pt.is0()) {
-        if (!book.has('INF')) book.set('INF', batch[k].d1);
-      } else {
-        nonZeroIdx.push(k);
-        nonZeroPts.push(batch[k].pt);
+    const nonZeroOff = [];
+    const infOff = [];
+    for (let i = 0; i < count; i += 1) {
+      if (cur.is0()) infOff.push(i);
+      else {
+        nonZeroPts.push(cur);
+        nonZeroOff.push(i);
+      }
+      cur = cur.subtract(giantStepPt);
+    }
+    for (const off of infOff) {
+      if (book.infIndex !== -1) {
+        const j = jBase + off;
+        const d1 = BigInt(book.infIndex);
+        const d2 = BigInt(j) * options.stride;
+        const receipt = verifyMitmMatch({
+          d1,
+          d2,
+          base: baseForVerify,
+          suffixHex: options.suffix ? options.suffix.hex : '',
+          publicKeyHex: pub.uncompressedHex,
+          expectedAddress,
+        });
+        if (receipt.verified) {
+          return { status: 'match', d: recombine(d1, d2), d1, d2, giantIndex: j, bookBuilt: options.bookSize, giantChecked: j + 1, receipt };
+        }
       }
     }
     if (nonZeroPts.length) {
       const normed = normalizeZ(Point, nonZeroPts);
       for (let k = 0; k < normed.length; k += 1) {
-        const key = pointKeyFromAffine(normed[k]);
-        if (!book.has(key)) book.set(key, batch[nonZeroIdx[k]].d1);
+        const j = jBase + nonZeroOff[k];
+        const fp = pointFingerprint64(normed[k]);
+        let matchedReceipt = null;
+        const hitD1 = book.findMatch(fp, (candD1) => {
+          const d2 = BigInt(j) * options.stride;
+          const r = verifyMitmMatch({
+            d1: BigInt(candD1),
+            d2,
+            base: baseForVerify,
+            suffixHex: options.suffix ? options.suffix.hex : '',
+            publicKeyHex: pub.uncompressedHex,
+            expectedAddress,
+          });
+          if (r.verified) {
+            matchedReceipt = r;
+            return true;
+          }
+          return false;
+        });
+        if (hitD1 !== -1 && matchedReceipt) {
+          const d1 = BigInt(hitD1);
+          const d2 = BigInt(j) * options.stride;
+          return { status: 'match', d: recombine(d1, d2), d1, d2, giantIndex: j, bookBuilt: options.bookSize, giantChecked: j + 1, receipt: matchedReceipt };
+        }
       }
     }
-    batch.length = 0;
-  };
-
-  for (let d1 = 0; d1 < options.bookSize; d1 += 1) {
-    batch.push({ d1, pt: baby });
-    baby = baby.add(BASE);
-    if (batch.length >= 128) flushBaby();
-  }
-  if (batch.length) flushBaby();
-
-  const giantStepPt = scalarMulSecp(options.stride);
-  let cur = reducedPoint;
-  for (let j = 0; j < options.giantSteps; j += 1) {
-    const norm = cur.is0() ? cur : normalizeZ(Point, [cur])[0];
-    const key = pointKeyFromAffine(norm);
-    const hit = book.get(key);
-    if (hit !== undefined) {
-      const d1 = BigInt(hit);
-      const d2 = BigInt(j) * options.stride;
-      const d = recombine(d1, d2);
-      const receipt = verifyMitmMatch({
-        d1,
-        d2,
-        base: options.strategy === 'hybrid_suffix' ? options.startOffset : options.anchorScalar,
-        suffixHex: options.suffix ? options.suffix.hex : '',
-        publicKeyHex: pub.uncompressedHex,
-        expectedAddress,
-      });
-      if (receipt.verified) {
-        return { status: 'match', d, d1, d2, giantIndex: j, bookBuilt: options.bookSize, giantChecked: j + 1, receipt };
-      }
-    }
-    cur = cur.subtract(giantStepPt);
   }
   return { status: 'exhausted', bookBuilt: options.bookSize, giantChecked: options.giantSteps };
 }
@@ -632,9 +997,9 @@ export function verifyMitmMatch({
   };
 }
 
-// Generates a fresh ephemeral synthetic secp256k1 target that genuinely sits inside the
+// Generates a fresh ephemeral synthetic secp256k1 target sitting genuinely inside the
 // currently configured search window (zero hardcoded keys or third-party targets).
-export function buildSyntheticMitmTarget(options, { getRandomValues } = {}) {
+export function buildSyntheticMitmTarget(options, { getRandomValues, preferFarEdge = false } = {}) {
   const fill = getRandomValues || ((buf) => globalThis.crypto.getRandomValues(buf));
   const randInt = (maxExclusive) => {
     const arr = new Uint32Array(1);
@@ -642,15 +1007,30 @@ export function buildSyntheticMitmTarget(options, { getRandomValues } = {}) {
     return maxExclusive <= 1 ? 0 : arr[0] % maxExclusive;
   };
 
-  const d1 = options.strategy === 'hybrid_seq_addr' ? randInt(options.giantSteps) : randInt(options.bookSize);
-  const giantIndex = options.strategy === 'hybrid_seq_addr' ? 0 : randInt(options.giantSteps);
+  const d1 = options.strategy === 'hybrid_seq_addr'
+    ? (preferFarEdge ? Math.max(0, options.giantSteps - 1 - randInt(Math.max(1, Math.floor(options.giantSteps * 0.1)))) : randInt(options.giantSteps))
+    : randInt(options.bookSize);
+  const giantIndex = options.strategy === 'hybrid_seq_addr'
+    ? 0
+    : (preferFarEdge
+        ? Math.min(options.giantSteps - 1, Math.floor(options.giantSteps * 0.85) + randInt(Math.max(1, Math.floor(options.giantSteps * 0.15))))
+        : randInt(options.giantSteps));
   const d2 = BigInt(giantIndex) * options.stride;
+
   let scalar;
+  let sampleBase;
   if (options.strategy === 'hybrid_suffix') {
     const high = options.startOffset + BigInt(d1) + d2;
     scalar = mod((high << BigInt(options.suffix.bits)) + options.suffix.value, SECP256K1_ORDER);
+    sampleBase = options.startOffset;
+  } else if (options.strategy === 'hybrid_middle') {
+    const baseHigh = (options.upperPrefix << BigInt(options.middleBits)) + options.startOffset;
+    const high = baseHigh + BigInt(d1) + d2;
+    scalar = mod((high << BigInt(options.suffix.bits)) + options.suffix.value, SECP256K1_ORDER);
+    sampleBase = baseHigh;
   } else {
     scalar = mod(options.anchorScalar + BigInt(d1) + d2, SECP256K1_ORDER);
+    sampleBase = options.anchorScalar;
   }
   if (scalar === 0n) scalar = 1n;
 
@@ -660,10 +1040,9 @@ export function buildSyntheticMitmTarget(options, { getRandomValues } = {}) {
   return {
     publicKeyHex,
     address,
-    // Hint coordinates only used when user explicitly asks for verifier sample; scanner discards secret.
     sampleD1: String(d1),
     sampleD2: d2.toString(),
-    sampleBase: (options.strategy === 'hybrid_suffix' ? options.startOffset : options.anchorScalar).toString(),
+    sampleBase: sampleBase.toString(),
     sampleSuffixHex: options.suffix ? options.suffix.hex : '',
   };
 }
@@ -676,8 +1055,11 @@ export function evaluateMitmBudget({
   ratePerSec = 0,
   effectiveSpaceBits = 64,
   windowWidth = BigInt(DEFAULT_BOOK_SIZE) * BigInt(DEFAULT_GIANT_STEPS),
-  estimatedMemoryBytes = estimateBookMemoryBytes(DEFAULT_BOOK_SIZE),
+  estimatedMemoryBytes = estimateCompactBookBytes(DEFAULT_BOOK_SIZE),
+  totalWorkerMemoryBytes = null,
+  workers = 1,
   strategy = 'hybrid_low_bits',
+  bookCached = false,
 }) {
   const hasRate = Number.isFinite(ratePerSec) && ratePerSec > 0;
   const remainingOps = Math.max(0, totalOpsBudget - opsCompleted);
@@ -691,7 +1073,6 @@ export function evaluateMitmBudget({
     bindingHardStop = 'time_budget';
   }
 
-  // Full un-capped space estimate: O(2^(bits/2) * 2) for MITM, O(2^bits) for sequential.
   const fullMitmOpsApprox = strategy === 'hybrid_seq_addr'
     ? (effectiveSpaceBits <= 1020 ? 2 ** effectiveSpaceBits : Infinity)
     : (effectiveSpaceBits / 2 <= 1020 ? 2 * (2 ** (effectiveSpaceBits / 2)) : Infinity);
@@ -699,17 +1080,18 @@ export function evaluateMitmBudget({
 
   const fullSpaceFitsWindow = effectiveSpaceBits <= 52 && windowWidth >= (1n << BigInt(effectiveSpaceBits));
   const speedupVsBruteForce = totalOpsBudget > 0 ? Number(windowWidth) / totalOpsBudget : 1;
+  const totalRam = totalWorkerMemoryBytes ?? (estimatedMemoryBytes * Math.max(1, workers));
 
   let advisoryLevel = 'hard_stop';
-  let advisoryBadge = 'HARD STOP ENFORCED';
-  let advisoryText = `Bounded window covers ${formatBigIntCompact(windowWidth)} keys inside the 2^${effectiveSpaceBits} ${strategy === 'hybrid_suffix' ? 'suffix-reduced ' : ''}space using ${totalOpsBudget.toLocaleString('en-US')} max EC ops (~${formatBytes(estimatedMemoryBytes)} Book RAM). Hard stop halts automatically and moves to post-processing.`;
+  let advisoryBadge = bookCached ? 'BOOK HOT · CAPPED' : 'HARD STOP ENFORCED';
+  let advisoryText = `Real secp256k1 window covers ${formatBigIntCompact(windowWidth)} keys inside the 2^${effectiveSpaceBits} ${strategy === 'hybrid_suffix' ? 'suffix-reduced ' : strategy === 'hybrid_middle' ? 'middle-wildcard ' : ''}space using ${totalOpsBudget.toLocaleString('en-US')} max EC ops (~${formatBytes(totalRam)} across ${workers} worker${workers > 1 ? 's' : ''}).`;
 
   if (fullSpaceFitsWindow) {
     advisoryLevel = 'within_budget';
     advisoryBadge = 'FULL SPACE COVERED';
-    advisoryText = `Your configured window (${formatBigIntCompact(windowWidth)} keys) covers the entire 2^${effectiveSpaceBits} space! Any valid key in this space is guaranteed to match before the hard stop.`;
-  } else if (estimatedMemoryBytes >= 24 * 1024 * 1024) {
-    advisoryBadge = 'HIGH BOOK RAM · CAPPED';
+    advisoryText = `Your configured window (${formatBigIntCompact(windowWidth)} keys) covers the entire 2^${effectiveSpaceBits} space! Any valid key matching these constraints is guaranteed to hit before the hard stop.`;
+  } else if (totalRam >= 128 * 1024 * 1024) {
+    advisoryBadge = 'LARGE BOOK RAM · CAPPED';
   }
 
   return {
@@ -724,9 +1106,85 @@ export function evaluateMitmBudget({
     windowWidth,
     speedupVsBruteForce: Number.isFinite(speedupVsBruteForce) ? speedupVsBruteForce : 1,
     estimatedMemoryBytes,
+    totalWorkerMemoryBytes: totalRam,
     advisoryLevel,
     advisoryBadge,
     advisoryText,
+  };
+}
+
+export function serializeCheckpoint(run, formSnapshot = {}) {
+  const report = run?.postProcessing || (run ? buildMitmPostProcessingReport(run) : null);
+  return {
+    schema: 'seedlab-mitm-checkpoint-v2',
+    savedAt: new Date().toISOString(),
+    strategy: run?.strategy || formSnapshot.strategy || 'hybrid_low_bits',
+    addressInput: run?.targetAddress ?? formSnapshot.addressInput ?? '',
+    publicKeyInput: run?.targetPubKey ?? formSnapshot.publicKeyInput ?? '',
+    lastBits: String(formSnapshot.lastBits ?? DEFAULT_LAST_BITS),
+    middleBits: String(formSnapshot.middleBits ?? 32),
+    upperPrefix: formSnapshot.upperPrefix ?? (run?.upperPrefix ? `0x${BigInt(run.upperPrefix).toString(16)}` : '0x0'),
+    suffixHex: run?.suffixHex || formSnapshot.suffixHex || '0xaaaa',
+    batchList: formSnapshot.batchList || '',
+    startOffset: report?.checkpoint.nextResumeOffset ?? formSnapshot.startOffset ?? '0',
+    bookSize: String(run?.bookSize || formSnapshot.bookSize || DEFAULT_BOOK_SIZE),
+    giantSteps: String(run?.giantSteps || formSnapshot.giantSteps || DEFAULT_GIANT_STEPS),
+    strideOverride: formSnapshot.strideOverride || '',
+    workers: String(run?.workers || formSnapshot.workers || 1),
+    autoWindows: String(formSnapshot.autoWindows ?? 1),
+    direction: run?.direction || formSnapshot.direction || 'forward',
+    maxSeconds: run?.maxSeconds ? String(run.maxSeconds) : (formSnapshot.maxSeconds || ''),
+    cumulativeWindows: run?.windowsCompleted ?? 0,
+    cumulativeKeysCovered: String(run?.totalKeysCovered || report?.keysCovered || '0'),
+    cumulativeOps: run?.totalOpsExecuted ?? report?.opsCompleted ?? 0,
+  };
+}
+
+export function parseCheckpoint(rawJson) {
+  const data = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  if (!data || typeof data !== 'object') {
+    throw new Error('Checkpoint must be a JSON object.');
+  }
+  const validStrats = new Set(MITM_STRATEGIES.map((s) => s.id));
+  if (!validStrats.has(data.strategy)) {
+    throw new Error(`Checkpoint strategy "${data.strategy}" is not supported.`);
+  }
+  // Validate the embedded options right away so broken files fail clearly.
+  validateMitmOptions({
+    strategy: data.strategy,
+    bookSize: data.bookSize ?? DEFAULT_BOOK_SIZE,
+    giantSteps: data.giantSteps ?? DEFAULT_GIANT_STEPS,
+    maxSeconds: data.maxSeconds ?? '',
+    lastBits: data.lastBits ?? DEFAULT_LAST_BITS,
+    middleBits: data.middleBits ?? 32,
+    upperPrefix: data.upperPrefix ?? '0x0',
+    startOffset: data.startOffset ?? '0',
+    suffixHex: data.suffixHex ?? '0xaaaa',
+    strideOverride: data.strideOverride ?? '',
+    workers: data.workers ?? 1,
+    autoWindows: data.autoWindows ?? 1,
+    direction: data.direction ?? 'forward',
+    batchList: data.batchList ?? '',
+  });
+  return {
+    strategy: data.strategy,
+    addressInput: String(data.addressInput ?? ''),
+    publicKeyInput: String(data.publicKeyInput ?? ''),
+    lastBits: String(data.lastBits ?? DEFAULT_LAST_BITS),
+    middleBits: String(data.middleBits ?? 32),
+    upperPrefix: String(data.upperPrefix ?? '0x0'),
+    suffixHex: String(data.suffixHex ?? '0xaaaa'),
+    batchList: String(data.batchList ?? ''),
+    startOffset: String(data.startOffset ?? '0'),
+    bookSize: String(data.bookSize ?? DEFAULT_BOOK_SIZE),
+    giantSteps: String(data.giantSteps ?? DEFAULT_GIANT_STEPS),
+    strideOverride: String(data.strideOverride ?? ''),
+    workers: String(data.workers ?? 1),
+    autoWindows: String(data.autoWindows ?? 1),
+    direction: data.direction === 'bidirectional' ? 'bidirectional' : 'forward',
+    maxSeconds: String(data.maxSeconds ?? ''),
+    cumulativeWindows: Number(data.cumulativeWindows) || 0,
+    cumulativeKeysCovered: String(data.cumulativeKeysCovered ?? '0'),
   };
 }
 
@@ -735,42 +1193,52 @@ export function buildMitmPostProcessingReport(run) {
   const bookSize = Math.max(0, Number(run.bookSize) || 0);
   const giantChecked = Math.max(0, Number(run.giantChecked) || 0);
   const giantSteps = Math.max(1, Number(run.giantSteps) || 1);
+  const bookReused = Boolean(run.bookReused);
+  const bookOpsThisRun = bookReused ? 0 : bookBuilt;
+  const totalOpsExecuted = Number(run.totalOpsExecuted ?? (bookOpsThisRun + giantChecked));
+  const totalOpsBudget = Math.max(1, Number(run.totalOpsBudget ?? (bookSize + giantSteps)));
   const opsCompleted = bookBuilt + giantChecked;
-  const totalOpsBudget = Math.max(1, bookSize + giantSteps);
   const opsSaved = Math.max(0, totalOpsBudget - opsCompleted);
   const budgetUsedPct = Math.min(100, (opsCompleted / totalOpsBudget) * 100);
   const budgetSavedPct = Math.max(0, (opsSaved / totalOpsBudget) * 100);
 
-  const keysCovered = run.strategy === 'hybrid_seq_addr'
+  const windowKeysCovered = run.strategy === 'hybrid_seq_addr'
     ? BigInt(giantChecked)
     : BigInt(bookBuilt) * BigInt(giantChecked);
+  const cumulativeKeysCovered = run.totalKeysCovered !== undefined
+    ? BigInt(run.totalKeysCovered)
+    : windowKeysCovered;
   const totalWindow = run.strategy === 'hybrid_seq_addr'
     ? BigInt(giantSteps)
     : BigInt(bookSize) * BigInt(giantSteps);
   const haltedEarly = run.status !== 'exhausted' && opsCompleted < totalOpsBudget;
+  const windowsCompleted = Number(run.windowsCompleted ?? (run.status === 'exhausted' ? 1 : 0));
+  const workers = Math.max(1, Number(run.workers) || 1);
 
   const metaMap = {
     match: {
       stopCode: 'EARLY_MITM_MATCH',
       stopTitle: haltedEarly ? 'Early halt — Book/Meet match verified (R₁ = R_target)' : 'Match verified at final giant step (R₁ = R_target)',
-      nextAction: 'Recombined scalar d independently passed d · G = P_target and EIP-55 Keccak-256 verification. Export the JSON receipt or inspect it in the Match verifier tab.',
+      nextAction: 'Recombined scalar d independently passed real 256-bit secp256k1 d · G = P_target and EIP-55 Keccak-256 verification. Export the JSON receipt or inspect it in the Match verifier tab.',
     },
     exhausted: {
       stopCode: 'HARD_STOP_WINDOW',
-      stopTitle: `Hard stop — window exhausted (${formatBigIntCompact(totalWindow)} keys checked)`,
+      stopTitle: windowsCompleted > 1
+        ? `Hard stop — ${windowsCompleted} windows completed (${formatBigIntCompact(cumulativeKeysCovered)} real keys proven)`
+        : `Hard stop — window exhausted (${formatBigIntCompact(totalWindow)} real keys proven)`,
       nextAction: run.effectiveSpaceBits > 40
-        ? `No match inside this ${formatBigIntCompact(totalWindow)}-key slice of the 2^${run.effectiveSpaceBits} space. Advance the start offset to scan an adjacent window, or reassess keyspace assumptions — full 2^${run.effectiveSpaceBits} recovery exceeds browser compute.`
-        : 'Window completed with no match. Advance the start offset or widen the Book/Giant step counts.',
+        ? `Mathematically ruled out all ${formatBigIntCompact(cumulativeKeysCovered)} keys in the scanned slice(s) of 2^${run.effectiveSpaceBits}. Click “Advance offset →” (Book stays hot in RAM!) or save a checkpoint JSON to resume later.`
+        : 'Scanned window(s) completed with no match. Advance the offset (Book stays cached!) or adjust prefix/suffix criteria.',
     },
     time_limit: {
       stopCode: 'HARD_STOP_TIME',
       stopTitle: `Hard stop — ${run.maxSeconds}s time budget reached`,
-      nextAction: 'Wall-clock budget halted the worker cleanly during ' + (run.phase === 'book' ? 'Phase 1 (Book setup).' : 'Phase 2 (Meet sweep).') + ' Export the checkpoint below to resume from the exact next offset.',
+      nextAction: `Wall-clock budget halted all ${workers} worker(s) cleanly during ${run.phase === 'book' ? 'Phase 1 (Book setup)' : 'Phase 2 (Meet sweep)'}. Export the checkpoint JSON or click “Advance offset →” to continue with the cached Book.`,
     },
     stopped: {
       stopCode: 'MANUAL_STOP',
       stopTitle: 'Stopped manually — moved to post-processing',
-      nextAction: 'Partial Book/Meet progress and next resume offset are preserved below.',
+      nextAction: 'Partial campaign progress and exact next resume offset are preserved below (Book remains hot in worker memory until cleared or resized).',
     },
     error: {
       stopCode: 'WORKER_ERROR',
@@ -780,37 +1248,50 @@ export function buildMitmPostProcessingReport(run) {
   };
   const meta = metaMap[run.status] ?? metaMap.stopped;
 
-  const nextResumeOffset = run.strategy === 'hybrid_seq_addr'
-    ? (BigInt(run.startOffset || '0') + BigInt(giantChecked)).toString()
-    : (BigInt(run.startOffset || '0') + BigInt(giantChecked) * BigInt(run.stride || String(bookSize || 1))).toString();
+  const activeOffset = BigInt(run.currentOffset ?? run.startOffset ?? '0');
+  const nextResumeOffset = run.nextResumeOffset !== undefined
+    ? String(run.nextResumeOffset)
+    : (run.strategy === 'hybrid_seq_addr'
+        ? (activeOffset + BigInt(giantChecked)).toString()
+        : (activeOffset + BigInt(giantChecked) * BigInt(run.stride || String(bookSize || 1))).toString());
 
   return {
     stopCode: meta.stopCode,
     stopTitle: meta.stopTitle,
     haltedEarly,
+    realArithmetic: '@noble/curves/secp256k1 (Jacobian + normalizeZ batch inversion)',
     strategy: run.strategy,
+    workers,
+    bookReused,
+    direction: run.direction || 'forward',
+    windowsCompleted,
+    candidatesTested: Number(run.candidatesTested || 1),
     phaseAtStop: run.phase || 'done',
     bookBuilt,
     bookSize,
     giantChecked,
     giantSteps,
     opsCompleted,
+    totalOpsExecuted,
     totalOpsBudget,
     opsSaved,
     budgetUsedPercent: Number(budgetUsedPct.toFixed(2)),
     budgetSavedPercent: Number(budgetSavedPct.toFixed(2)),
-    keysCovered: keysCovered.toString(),
-    keysCoveredDisplay: formatBigIntCompact(keysCovered),
+    keysCovered: cumulativeKeysCovered.toString(),
+    keysCoveredDisplay: formatBigIntCompact(cumulativeKeysCovered),
     windowWidth: totalWindow.toString(),
     windowWidthDisplay: formatBigIntCompact(totalWindow),
     effectiveSpaceBits: run.effectiveSpaceBits,
-    estimatedBookRam: formatBytes(estimateBookMemoryBytes(bookBuilt)),
+    estimatedBookRam: formatBytes(estimateCompactBookBytes(bookBuilt)),
+    totalWorkerRam: formatBytes(estimateCompactBookBytes(bookBuilt) * workers),
     elapsedMs: Number((run.elapsedMs || 0).toFixed(2)),
     bookElapsedMs: Number((run.bookElapsedMs || 0).toFixed(2)),
     timeBudgetSeconds: run.maxSeconds ?? null,
     ratePerSec: Number((run.ratePerSec || 0).toFixed(2)),
+    rangeHex: run.rangeHex || null,
     checkpoint: {
       startOffset: String(run.startOffset || '0'),
+      currentOffset: activeOffset.toString(),
       upperPrefix: String(run.upperPrefix || '0'),
       suffixHex: run.suffixHex || null,
       stride: String(run.stride || '1'),
@@ -833,21 +1314,26 @@ export function buildMitmPostProcessingReport(run) {
 
 export function formatMitmPostProcessingText(report, run) {
   const lines = [
-    'SEEDLAB MITM SCANNER · POST-PROCESSING SUMMARY',
+    'SEEDLAB MITM SCANNER · POST-PROCESSING SUMMARY (REAL SECP256K1)',
+    `engine: ${report.realArithmetic}`,
     `stop_code: ${report.stopCode}`,
     `stop_title: ${report.stopTitle}`,
-    `strategy: ${report.strategy}`,
+    `strategy: ${report.strategy} (${report.direction}, ${report.workers} worker(s))`,
     `target: ${run.targetLabel}`,
     `effective_space_bits: 2^${report.effectiveSpaceBits}`,
+    `windows_completed: ${report.windowsCompleted} (candidates tested: ${report.candidatesTested})`,
     `phase_at_stop: ${report.phaseAtStop}`,
-    `book_entries: ${report.bookBuilt.toLocaleString('en-US')} / ${report.bookSize.toLocaleString('en-US')} (${report.estimatedBookRam})`,
-    `giant_steps: ${report.giantChecked.toLocaleString('en-US')} / ${report.giantSteps.toLocaleString('en-US')}`,
-    `ec_ops: ${report.opsCompleted.toLocaleString('en-US')} / ${report.totalOpsBudget.toLocaleString('en-US')} (${report.budgetUsedPercent}% used; ${report.opsSaved.toLocaleString('en-US')} saved / ${report.budgetSavedPercent}%)`,
-    `effective_keys_covered: ${report.keysCoveredDisplay} / ${report.windowWidthDisplay}`,
+    `book_entries: ${report.bookBuilt.toLocaleString('en-US')} / ${report.bookSize.toLocaleString('en-US')} (${report.estimatedBookRam}/worker · ${report.totalWorkerRam} total · reused=${report.bookReused})`,
+    `giant_steps_last_window: ${report.giantChecked.toLocaleString('en-US')} / ${report.giantSteps.toLocaleString('en-US')}`,
+    `total_ec_ops_executed: ${report.totalOpsExecuted.toLocaleString('en-US')}`,
+    `effective_keys_proven: ${report.keysCoveredDisplay}`,
     `elapsed: ${formatDuration(report.elapsedMs)} (${report.elapsedMs} ms)`,
     `throughput_ops_per_sec: ${report.ratePerSec}`,
     `next_resume_offset: ${report.checkpoint.nextResumeOffset}`,
   ];
+  if (report.rangeHex) {
+    lines.push(`last_window_hex_range: ${report.rangeHex.minHex} .. ${report.rangeHex.maxHex}`);
+  }
   if (report.solution) {
     lines.push(`d1_book: ${report.solution.d1}`);
     lines.push(`d2_meet: ${report.solution.d2}`);

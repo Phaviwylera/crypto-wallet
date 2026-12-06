@@ -1,5 +1,6 @@
 import './style.css';
 import {
+  AUTO_WINDOW_PRESETS,
   BOOK_PRESETS,
   COMPLEXITY_MATRIX,
   DEFAULT_BOOK_SIZE,
@@ -7,14 +8,20 @@ import {
   DEFAULT_LAST_BITS,
   GIANT_PRESETS,
   LAST_BITS_PRESETS,
+  MAX_AUTO_WINDOWS,
+  MAX_BATCH_CANDIDATES,
   MAX_BOOK_SIZE,
   MAX_GIANT_STEPS,
   MAX_TIME_BUDGET_SECONDS,
+  MAX_TOTAL_BOOK_RAM_BYTES,
+  MAX_WORKERS,
   MITM_STRATEGIES,
   TIME_BUDGET_PRESETS,
+  WINDOW_PRESETS,
   buildMitmPostProcessingReport,
   buildSyntheticMitmTarget,
-  estimateBookMemoryBytes,
+  computeScalarRangeHex,
+  estimateCompactBookBytes,
   evaluateMitmBudget,
   formatBigIntCompact,
   formatBytes,
@@ -22,8 +29,11 @@ import {
   formatDuration,
   formatLongEta,
   formatMitmPostProcessingText,
+  nextWindowOffset,
+  parseCheckpoint,
   parseEthereumAddress,
   pow2Display,
+  serializeCheckpoint,
   validateMitmOptions,
   validateTargetPair,
   verifyMitmMatch,
@@ -36,25 +46,39 @@ const TABS = [
   ['results', 'Results'],
 ];
 
+const DETECTED_CORES = Math.max(1, Math.min(MAX_WORKERS, Number(globalThis.navigator?.hardwareConcurrency) || 1));
+const DEFAULT_WORKERS = Math.min(4, DETECTED_CORES);
+
 const app = document.querySelector('#mitm-scanner-app');
 
 const state = {
   tab: 'scanner',
-  strategy: 'hybrid_low_bits', // 'hybrid_low_bits' | 'hybrid_suffix' | 'pure_mitm' | 'hybrid_seq_addr'
+  strategy: 'hybrid_low_bits', // 'hybrid_low_bits' | 'hybrid_suffix' | 'hybrid_middle' | 'pure_mitm' | 'hybrid_seq_addr'
   addressInput: '',
   publicKeyInput: '',
   lastBits: String(DEFAULT_LAST_BITS),
+  middleBits: '32',
   upperPrefix: '0x0',
   suffixHex: '0xaaaa',
+  batchList: '',
   startOffset: '0',
   bookSize: String(DEFAULT_BOOK_SIZE),
   giantSteps: String(DEFAULT_GIANT_STEPS),
   strideOverride: '',
+  workers: String(DEFAULT_WORKERS),
+  autoWindows: '1',
+  direction: 'forward', // 'forward' | 'bidirectional'
   maxSeconds: '',
   advancedOpen: false,
+  batchOpen: false,
   formError: '',
   run: null,
   history: [],
+  integrity: {
+    running: false,
+    result: null,
+    error: '',
+  },
   verifier: {
     publicKeyHex: '',
     expectedAddress: '',
@@ -67,10 +91,15 @@ const state = {
   },
 };
 
-let activeWorker = null;
+// Persistent worker pool keeps CompactPointBook hot across auto-advance windows,
+// batch candidates, and follow-up runs with the same bookSize (no SharedArrayBuffer required).
+const workerPool = []; // Array<{ worker: Worker, index: number, bookSize: number }>
 let elapsedTimer = null;
 let runCounter = 0;
+let jobCounter = 0;
 let toastTimer = null;
+let activeCampaign = null;
+let integrityWorker = null;
 
 function esc(value) {
   return String(value ?? '')
@@ -92,7 +121,7 @@ function toast(message, isError = false) {
   el.setAttribute('role', 'status');
   el.textContent = message;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.remove(), 3400);
+  toastTimer = setTimeout(() => el.remove(), 3600);
 }
 
 async function copyText(text) {
@@ -114,6 +143,12 @@ function downloadJson(filename, payload) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function formatPresetCount(n) {
+  if (n >= 1_048_576 && n % 1_048_576 === 0) return `${n / 1_048_576}M`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}K`;
+  return n.toLocaleString('en-US');
+}
+
 function isRunning() {
   return state.run?.status === 'running';
 }
@@ -133,11 +168,42 @@ function stopElapsedClock() {
   }
 }
 
-function terminateWorker() {
-  stopElapsedClock();
-  if (activeWorker) {
-    activeWorker.terminate();
-    activeWorker = null;
+function poolCacheSummary() {
+  const hot = workerPool.filter((entry) => entry.bookSize > 0);
+  if (!hot.length) return { hot: false, count: 0, bookSize: 0, totalBytes: 0 };
+  const bookSize = hot[0].bookSize;
+  const matching = hot.filter((entry) => entry.bookSize === bookSize).length;
+  return {
+    hot: true,
+    count: matching,
+    bookSize,
+    totalBytes: estimateCompactBookBytes(bookSize) * matching,
+  };
+}
+
+function ensureWorkerPool(targetCount) {
+  while (workerPool.length > targetCount) {
+    const removed = workerPool.pop();
+    removed.worker.terminate();
+  }
+  while (workerPool.length < targetCount) {
+    const idx = workerPool.length;
+    const worker = new Worker(new URL('./mitm-worker.js', import.meta.url), { type: 'module' });
+    workerPool.push({ worker, index: idx, bookSize: 0 });
+  }
+  return workerPool;
+}
+
+function clearWorkerPool(terminateAll = false) {
+  if (terminateAll) {
+    while (workerPool.length) {
+      workerPool.pop().worker.terminate();
+    }
+    return;
+  }
+  for (const entry of workerPool) {
+    entry.bookSize = 0;
+    entry.worker.postMessage({ type: 'clear_book' });
   }
 }
 
@@ -148,21 +214,32 @@ function formatRate(rate) {
   return `${Math.round(rate).toLocaleString('en-US')} /s`;
 }
 
+function currentFormSnapshot() {
+  return {
+    strategy: state.strategy,
+    addressInput: state.addressInput,
+    publicKeyInput: state.publicKeyInput,
+    bookSize: state.bookSize,
+    giantSteps: state.giantSteps,
+    maxSeconds: state.maxSeconds,
+    lastBits: state.lastBits,
+    middleBits: state.middleBits,
+    upperPrefix: state.upperPrefix,
+    startOffset: state.startOffset,
+    suffixHex: state.suffixHex,
+    strideOverride: state.strideOverride,
+    workers: state.workers,
+    autoWindows: state.autoWindows,
+    direction: state.direction,
+    batchList: state.batchList,
+  };
+}
+
 function safeCurrentOptions() {
   try {
     return {
       ok: true,
-      options: validateMitmOptions({
-        strategy: state.strategy,
-        bookSize: state.bookSize,
-        giantSteps: state.giantSteps,
-        maxSeconds: state.maxSeconds,
-        lastBits: state.lastBits,
-        upperPrefix: state.upperPrefix,
-        startOffset: state.startOffset,
-        suffixHex: state.suffixHex,
-        strideOverride: state.strideOverride,
-      }),
+      options: validateMitmOptions(currentFormSnapshot()),
     };
   } catch (error) {
     return { ok: false, error: error?.message ?? String(error) };
@@ -232,13 +309,18 @@ function budgetSnapshot(run, effectiveRate = null, elapsedOverride = null) {
       ratePerSec: effectiveRate !== null ? effectiveRate : (run.ratePerSec || 0),
       effectiveSpaceBits: run.effectiveSpaceBits,
       windowWidth: BigInt(run.windowWidth),
-      estimatedMemoryBytes: estimateBookMemoryBytes(run.bookSize),
+      estimatedMemoryBytes: estimateCompactBookBytes(run.bookSize),
+      totalWorkerMemoryBytes: estimateCompactBookBytes(run.bookSize) * (run.workers || 1),
+      workers: run.workers || 1,
       strategy: run.strategy,
+      bookCached: Boolean(run.bookReused),
     });
   }
   const parsed = safeCurrentOptions();
   if (parsed.ok) {
     const o = parsed.options;
+    const cache = poolCacheSummary();
+    const willReuse = o.bookSize > 0 && cache.hot && cache.bookSize === o.bookSize && cache.count >= o.workers;
     return evaluateMitmBudget({
       opsCompleted: 0,
       totalOpsBudget: o.totalOpsBudget,
@@ -248,7 +330,10 @@ function budgetSnapshot(run, effectiveRate = null, elapsedOverride = null) {
       effectiveSpaceBits: o.effectiveSpaceBits,
       windowWidth: o.windowWidth,
       estimatedMemoryBytes: o.estimatedMemoryBytes,
+      totalWorkerMemoryBytes: o.totalWorkerMemoryBytes,
+      workers: o.workers,
       strategy: o.strategy,
+      bookCached: willReuse,
     });
   }
   return evaluateMitmBudget({});
@@ -256,32 +341,49 @@ function budgetSnapshot(run, effectiveRate = null, elapsedOverride = null) {
 
 function statusMeta(run) {
   if (!run) {
-    return { code: 'IDLE', cls: 'violet', label: 'Idle — configure a Hybrid or Meet-in-the-Middle window and start.' };
+    return { code: 'IDLE', cls: 'violet', label: 'Idle — configure a real secp256k1 Hybrid or MITM campaign and start.' };
   }
+  const wTag = run.autoWindows === 0
+    ? `win #${run.currentWindowIndex + 1}`
+    : run.autoWindows > 1
+      ? `win ${run.currentWindowIndex + 1}/${run.autoWindows}`
+      : '';
+  const cTag = run.totalCandidates > 1 ? ` · cand ${run.currentCandidateIndex + 1}/${run.totalCandidates}` : '';
+  const scopeTag = (wTag || cTag) ? ` (${[wTag, cTag.replace(/^ · /, '')].filter(Boolean).join(' · ')})` : '';
+
   if (run.status === 'running') {
     if (run.stopping) {
-      return { code: 'STOPPING', cls: 'amber', label: 'Stopping worker after current chunk → post-processing…' };
+      return { code: 'STOPPING', cls: 'amber', label: `Stopping ${run.workers} worker(s) after current chunk → post-processing…` };
     }
     if (run.strategy === 'hybrid_seq_addr') {
-      return { code: 'SCANNING', cls: 'cyan', label: `Sequential range scan · checking ${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')} scalars…` };
+      return { code: 'SCANNING', cls: 'cyan', label: `Sequential scan ×${run.workers}W${scopeTag} · ${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')} scalars…` };
     }
     if (run.phase === 'book') {
-      return { code: 'PHASE 1 · BOOK', cls: 'violet', label: `Building Book R₁ = d₁·G (${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')})…` };
+      return { code: 'PHASE 1 · BOOK', cls: 'violet', label: `Building compact Book R₁ = d₁·G (${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')})…` };
     }
-    return { code: 'PHASE 2 · MEET', cls: 'cyan', label: `Sweeping R_target = P − d₂·G (${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')})…` };
+    if (run.phase === 'broadcast') {
+      return { code: 'SYNCING BOOK', cls: 'violet', label: `Distributing typed-array Book to ${run.workers} workers…` };
+    }
+    return { code: 'PHASE 2 · MEET', cls: 'cyan', label: `Parallel Meet ×${run.workers}W${scopeTag}${run.bookReused ? ' · Book HOT' : ''} · ${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')} giant steps…` };
   }
   if (run.status === 'match') {
     const saved = Math.max(0, run.totalOpsBudget - (run.bookBuilt + run.giantChecked));
-    return { code: 'MATCH FOUND', cls: 'lime', label: `Halted early — verified match R₁ = R_target (${saved.toLocaleString('en-US')} ops saved).` };
+    return { code: 'MATCH FOUND', cls: 'lime', label: `Halted immediately — verified R₁ = R_target${scopeTag} (${saved.toLocaleString('en-US')} window ops saved).` };
   }
   if (run.status === 'exhausted') {
-    return { code: 'HARD STOP', cls: 'amber', label: `Window exhausted (${formatBigIntCompact(run.windowWidth)} keys checked) — post-processing ready.` };
+    return {
+      code: 'HARD STOP',
+      cls: 'amber',
+      label: run.windowsCompleted > 1
+        ? `${run.windowsCompleted} windows completed (${formatBigIntCompact(run.totalKeysCovered)} real keys proven) — Book stays hot.`
+        : `Window exhausted (${formatBigIntCompact(run.totalKeysCovered)} real keys proven) — Book stays hot.`,
+    };
   }
   if (run.status === 'time_limit') {
-    return { code: 'TIME STOP', cls: 'amber', label: `Hard stop — ${run.maxSeconds}s time budget reached — post-processing ready.` };
+    return { code: 'TIME STOP', cls: 'amber', label: `Hard stop — ${run.maxSeconds}s time budget reached (${formatBigIntCompact(run.totalKeysCovered)} keys proven).` };
   }
   if (run.status === 'stopped') {
-    return { code: 'STOPPED', cls: 'amber', label: `Stopped manually — post-processing & resume offset ready.` };
+    return { code: 'STOPPED', cls: 'amber', label: `Stopped manually — ${formatBigIntCompact(run.totalKeysCovered)} keys proven, checkpoint ready.` };
   }
   return { code: 'ERROR', cls: 'red', label: run.message || 'Worker reported an error.' };
 }
@@ -302,13 +404,15 @@ function hardEtaLabel(run, budget) {
     const parsed = safeCurrentOptions();
     if (!parsed.ok) return '—';
     const o = parsed.options;
-    return o.maxSeconds
-      ? `${o.totalOpsBudget.toLocaleString('en-US')} ops or ${formatDuration(o.maxSeconds * 1000)}`
-      : `${o.totalOpsBudget.toLocaleString('en-US')} ops cap`;
+    const winLabel = o.autoWindows === 0 ? '∞ windows' : o.autoWindows > 1 ? `${o.autoWindows}× windows` : `${o.totalOpsBudget.toLocaleString('en-US')} ops`;
+    return o.maxSeconds ? `${winLabel} or ${formatDuration(o.maxSeconds * 1000)}` : `${winLabel} cap`;
   }
   if (run.status === 'running') {
+    if (run.autoWindows === 0 && run.maxSeconds && budget.timeRemainingMs !== null) {
+      return `~${formatLongEta(budget.timeRemainingMs)} (time)`;
+    }
     if (budget.effectiveHardStopMs === null) return 'measuring…';
-    const tag = budget.bindingHardStop === 'time_budget' ? ' (time)' : '';
+    const tag = budget.bindingHardStop === 'time_budget' ? ' (time)' : ' (cur win)';
     return `~${formatLongEta(budget.effectiveHardStopMs)}${tag}`;
   }
   if (run.status === 'match') return 'halted early';
@@ -325,10 +429,35 @@ function fullSpaceEtaLabel(run, budget) {
     : pow2Display(budget.effectiveSpaceBits);
 }
 
-function keysCoveredForRun(run) {
+function cumulativeKeysForRun(run) {
   if (!run) return 0n;
-  if (run.strategy === 'hybrid_seq_addr') return BigInt(run.giantChecked || 0);
-  return BigInt(run.bookBuilt || 0) * BigInt(run.giantChecked || 0);
+  const completed = BigInt(run.completedWindowsKeys || '0');
+  if (run.status === 'exhausted') return BigInt(run.totalKeysCovered || completed.toString());
+  const inFlight = run.strategy === 'hybrid_seq_addr'
+    ? BigInt(run.giantChecked || 0)
+    : BigInt(run.bookBuilt || 0) * BigInt(run.giantChecked || 0);
+  return completed + inFlight;
+}
+
+function exactRangeNote(o) {
+  if (!o) return '';
+  if (o.strategy === 'hybrid_low_bits') {
+    const hiBits = 256 - o.lastBits;
+    return `Upper ${hiBits} bits are LOCKED to 0x${o.upperPrefix.toString(16)} (not arbitrary upper bits — secp256k1 order N is prime).`;
+  }
+  if (o.strategy === 'hybrid_suffix') {
+    return `Every candidate scalar tested ends in ${o.suffix.hex} (last ${o.suffix.bits} bits fixed; upper ${o.suffix.reducedKeyBits} bits swept).`;
+  }
+  if (o.strategy === 'hybrid_middle') {
+    const hiBits = 256 - o.middleBits - o.suffix.bits;
+    return `Upper ${hiBits} bits locked to 0x${o.upperPrefix.toString(16)} AND lower ${o.suffix.bits} bits locked to ${o.suffix.hex}; sweeping middle ${o.middleBits} bits.`;
+  }
+  if (o.strategy === 'hybrid_seq_addr') {
+    return `Direct O(W) step-by-step increment inside lower ${o.lastBits} bits with upper prefix 0x${o.upperPrefix.toString(16)}.`;
+  }
+  return o.isStrideContiguous
+    ? 'Contiguous O(√W) Meet-in-the-Middle window starting from base scalar.'
+    : `Sparse strided sampling (stride S = ${o.stride.toString()} > Book size B = ${o.bookSize}).`;
 }
 
 function statusBarMarkup() {
@@ -336,440 +465,447 @@ function statusBarMarkup() {
   const meta = statusMeta(run);
   const { bookPct, meetPct, totalPct } = progressWidths(run);
   const budget = budgetSnapshot(run);
-  const opsDone = run ? (run.bookBuilt + run.giantChecked) : 0;
-  const opsCap = run ? run.totalOpsBudget : (safeCurrentOptions().options?.totalOpsBudget || (DEFAULT_BOOK_SIZE + DEFAULT_GIANT_STEPS));
-  const covered = run ? formatBigIntCompact(keysCoveredForRun(run)) : '0';
-  const totalWin = formatBigIntCompact(budget.windowWidth);
-  const timeNote = run?.maxSeconds
-    ? ` · Time cap: ${formatDuration(run.maxSeconds * 1000)}`
-    : (!run && safeCurrentOptions().options?.maxSeconds ? ` · Time cap: ${formatDuration(safeCurrentOptions().options.maxSeconds * 1000)}` : '');
+  const totalOpsExec = run ? run.totalOpsExecuted : 0;
+  const winOpsDone = run ? (run.bookBuilt + run.giantChecked) : 0;
+  const opsCap = run ? run.totalOpsBudget : (safeCurrentOptions().ok ? safeCurrentOptions().options.totalOpsBudget : DEFAULT_BOOK_SIZE + DEFAULT_GIANT_STEPS);
+  const covered = cumulativeKeysForRun(run);
+  const timeNote = budget.timeRemainingMs !== null && run?.status === 'running'
+    ? ` · Time left: ${formatDuration(budget.timeRemainingMs)}`
+    : run?.maxSeconds
+      ? ` · Time cap: ${formatDuration(run.maxSeconds * 1000)}`
+      : '';
+  const stateAttr = run ? run.status : 'idle';
+  const ramDisplay = run
+    ? formatBytes(estimateCompactBookBytes(run.bookBuilt) * (run.workers || 1))
+    : formatBytes(budget.totalWorkerMemoryBytes);
 
-  return `<section class="status-bar" id="mitm-status-bar" data-state="${esc(run?.status || 'idle')}" aria-live="polite">
+  return `<section class="status-bar" id="mitm-status-bar" data-state="${stateAttr}" aria-live="polite">
     <div class="status-bar-top">
       <div class="status-bar-left">
         <span class="status-pulse" aria-hidden="true"></span>
-        <b id="sb-label">${esc(meta.label)}</b>
+        <strong id="sb-label">${esc(meta.label)}</strong>
       </div>
-      <div class="status-bar-meta">
-        <span>ELAPSED <strong id="sb-elapsed">${formatDuration(currentElapsedMs())}</strong></span>
-        <span>PROGRESS <strong id="sb-pct">${totalPct.toFixed(2)}%</strong></span>
-        <span title="Deterministic time remaining until the Book+Meet op cap or optional wall-clock time cap halts the worker.">HARD STOP ETA <strong id="sb-eta">${esc(hardEtaLabel(run, budget))}</strong></span>
-        <span title="Estimate for the full un-capped 2^k space using this strategy at current throughput.">FULL SPACE <strong id="sb-full-eta">${esc(fullSpaceEtaLabel(run, budget))}</strong></span>
-        ${isRunning() ? `<button class="button danger small" id="sb-stop" type="button" ${run.stopping ? 'disabled' : ''}>${run.stopping ? 'Stopping…' : 'Stop → Post-process'}</button>` : ''}
+      <div class="status-bar-right">
+        <span class="sb-pill">ELAPSED <b id="sb-elapsed">${formatDuration(currentElapsedMs())}</b></span>
+        <span class="sb-pill" title="Window hard stop or wall-clock time cap">HARD STOP <b id="sb-eta">${esc(hardEtaLabel(run, budget))}</b></span>
+        <span class="sb-pill" title="Full 2^k MITM cost at current multi-worker throughput">FULL 2^${budget.effectiveSpaceBits} <b id="sb-full-eta">${esc(fullSpaceEtaLabel(run, budget))}</b></span>
+        <span class="sb-pill">WIN <b id="sb-pct">${totalPct.toFixed(1)}%</b></span>
       </div>
     </div>
-    <div class="progress-track" id="sb-track" role="progressbar" aria-label="MITM dual-phase progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${totalPct.toFixed(2)}">
-      <div class="progress-fill-book" id="sb-fill-book" style="width:${bookPct.toFixed(3)}%"></div>
-      <div class="progress-fill-meet" id="sb-fill-meet" style="width:${meetPct.toFixed(3)}%"></div>
+    <div class="progress-track" role="progressbar" aria-label="MITM dual-phase window progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${totalPct.toFixed(1)}" id="sb-track">
+      <div class="progress-fill-book" id="sb-fill-book" style="width:${bookPct.toFixed(2)}%"></div>
+      <div class="progress-fill-meet" id="sb-fill-meet" style="width:${meetPct.toFixed(2)}%"></div>
     </div>
     <div class="status-bar-foot">
-      <span id="sb-ops">EC ops: ${opsDone.toLocaleString('en-US')} / ${opsCap.toLocaleString('en-US')} · Effective keys covered: ${esc(covered)} / ${esc(totalWin)}${esc(timeNote)}</span>
-      <span id="sb-rate">Rate: ${formatRate(run?.ratePerSec)} · Book RAM: ~${esc(formatBytes(budget.estimatedMemoryBytes))}</span>
+      <span id="sb-ops">Window ops: ${winOpsDone.toLocaleString('en-US')} / ${opsCap.toLocaleString('en-US')} · Total EC ops: ${totalOpsExec.toLocaleString('en-US')} · Keys proven: ${esc(formatBigIntCompact(covered))}${timeNote}</span>
+      <span id="sb-rate">Rate: ${formatRate(run?.ratePerSec)} · Workers: ${run?.workers ?? (safeCurrentOptions().ok ? safeCurrentOptions().options.workers : DEFAULT_WORKERS)} · Book RAM: ~${ramDisplay}</span>
     </div>
   </section>`;
 }
 
-function stoppingStageState(run) {
-  if (!run) return ['idle', 'idle', 'idle', 'idle'];
-  if (run.status === 'running') {
-    if (run.strategy === 'hybrid_seq_addr') return ['done', 'active', 'armed', 'pending'];
-    return run.phase === 'book'
-      ? ['active', 'pending', 'armed', 'pending']
-      : ['done', 'active', 'armed', 'pending'];
-  }
-  if (run.status === 'match') return ['done', 'done', 'done', 'done'];
-  if (run.status === 'exhausted' || run.status === 'time_limit' || run.status === 'stopped') {
-    return [run.bookBuilt >= run.bookSize ? 'done' : 'warn', 'warn', 'idle', 'idle'];
-  }
-  return ['warn', 'warn', 'warn', 'warn'];
+function integrityProofMarkup() {
+  const ig = state.integrity;
+  return `<div class="integrity-card" id="mm-integrity-card">
+    <div>
+      <strong>100% REAL SECP256K1 ARITHMETIC — ZERO SIMULATION</strong>
+      <div style="margin-top:2px">Every scan runs genuine <code>@noble/curves/secp256k1</code> Jacobian adds/subs + Montgomery <code>normalizeZ</code> batch inversions inside dedicated Web Workers. Want to verify on your own CPU? Hide a fresh random 256-bit secret near the far edge of a <code>2²⁶</code> (67.1M-key) window and watch the worker recover it from <code>P_target</code> alone.</div>
+    </div>
+    <button class="button ghost" type="button" id="btn-integrity-proof" ${ig.running || isRunning() ? 'disabled' : ''}>${ig.running ? 'Running real proof…' : 'Run real-scan integrity proof ✓'}</button>
+    ${ig.error ? `<div class="integrity-result" style="color:#ffbcb6">Proof failed: ${esc(ig.error)}</div>` : ''}
+    ${ig.result ? `<div class="integrity-result">
+      ✓ <strong>VERIFIED REAL RECOVERY</strong> · Window: <code>67,108,864 keys (2²⁶, 8,192×8,192)</code> · Real EC ops: <code>${ig.result.totalOps.toLocaleString('en-US')}</code> in <code>${ig.result.elapsedMs.toFixed(1)} ms</code> (<code>${Math.round(ig.result.opsPerSec).toLocaleString('en-US')} ops/s</code>) · Effective speed: <code>${formatBigIntCompact(BigInt(Math.round(ig.result.effKeysPerSec)))} keys/s</code><br>
+      Target <code>P_target</code> addr: <code>${esc(ig.result.address)}</code> · Recovered <code>d₁=${esc(ig.result.d1)}</code> + <code>d₂=${esc(ig.result.d2)}</code> · Exact match to hidden secret: <code>${ig.result.exactMatch ? 'TRUE' : 'FALSE'}</code> · <code>d = ${esc(ig.result.scalarHex)}</code>
+    </div>` : ''}
+  </div>`;
 }
 
 function monitorsMarkup(run) {
   const budget = budgetSnapshot(run);
-  const stages = stoppingStageState(run);
-  const opsDone = run ? (run.bookBuilt + run.giantChecked) : 0;
-  const opsCap = run ? run.totalOpsBudget : (safeCurrentOptions().options?.totalOpsBudget || (DEFAULT_BOOK_SIZE + DEFAULT_GIANT_STEPS));
-  const saved = Math.max(0, opsCap - opsDone);
-  const savedPct = opsCap > 0 ? (saved / opsCap) * 100 : 100;
+  const running = run?.status === 'running';
+  const isMatch = run?.status === 'match';
+  const isHard = run && (run.status === 'exhausted' || run.status === 'time_limit' || run.status === 'stopped');
+  const winOpsDone = run ? (run.bookBuilt + run.giantChecked) : 0;
+  const opsCap = run ? run.totalOpsBudget : (safeCurrentOptions().ok ? safeCurrentOptions().options.totalOpsBudget : DEFAULT_BOOK_SIZE + DEFAULT_GIANT_STEPS);
+  const opsSaved = Math.max(0, opsCap - winOpsDone);
+  const savedPct = opsCap > 0 ? (opsSaved / opsCap) * 100 : 100;
 
-  let smBadge = 'ARMED';
-  let smCls = 'emerald';
-  let smText = 'Every giant step looks up R_target = P_reduced − d₂·G in the Book hash map. On the first hit, the worker halts immediately, recombines d, and verifies d · G = P_target.';
-  if (run?.status === 'running') {
-    smBadge = run.phase === 'book' ? 'BOOK SETUP' : 'WATCHING';
-    smCls = run.phase === 'book' ? 'violet' : 'cyan';
-    smText = run.phase === 'book'
-      ? `Phase 1: indexing ${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')} baby-step points R₁ = d₁·G into the local Map…`
-      : `Phase 2: checked ${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')} giant steps (${formatBigIntCompact(keysCoveredForRun(run))} effective keys). Will halt instantly on match.`;
-  } else if (run?.status === 'match') {
-    smBadge = 'HALTED EARLY';
-    smCls = 'lime';
-    smText = `Match R₁ = R_target hit on step ${run.giantChecked.toLocaleString('en-US')} — skipped ${saved.toLocaleString('en-US')} remaining ops (${savedPct.toFixed(1)}% saved) and verified d · G = P_target.`;
-  } else if (run?.status === 'exhausted') {
-    smBadge = 'HARD STOP · CAP';
-    smCls = 'amber';
-    smText = `Exhausted all ${opsCap.toLocaleString('en-US')} configured EC ops (${formatBigIntCompact(run.windowWidth)} keys) with no match. Hard stop transitioned cleanly to post-processing.`;
-  } else if (run?.status === 'time_limit') {
-    smBadge = 'HARD STOP · TIME';
-    smCls = 'amber';
-    smText = `Wall-clock budget (${run.maxSeconds}s) reached — skipped ${saved.toLocaleString('en-US')} ops and saved resume checkpoint below.`;
-  } else if (run?.status === 'stopped') {
-    smBadge = 'MANUAL STOP';
-    smCls = 'amber';
-    smText = `Stopped manually with ${saved.toLocaleString('en-US')} ops remaining. Resume offset saved below.`;
+  let stopBadge = 'ARMED';
+  let stopBadgeCls = 'emerald';
+  let stopDetail = 'Active every giant step across all workers: first verified R₁ = R_target halts peer workers immediately.';
+  if (running) {
+    stopBadge = run.phase === 'book' ? 'BUILDING BOOK' : run.phase === 'broadcast' ? 'SYNCING' : 'WATCHING ×' + run.workers;
+    stopBadgeCls = 'violet';
+    stopDetail = run.phase === 'book'
+      ? `Phase 1: indexing compact 64-bit fingerprints of d₁·G (${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')})…`
+      : `Phase 2: checking ${run.workers} parallel slices for R₁ == P_reduced − d₂·G (lossless full 256-bit verify on hit).`;
+  } else if (isMatch) {
+    stopBadge = 'MATCH · HALTED';
+    stopBadgeCls = 'lime';
+    stopDetail = `Verified match halted all workers with ${opsSaved.toLocaleString('en-US')} ops (${savedPct.toFixed(1)}%) left in the window.`;
+  } else if (isHard) {
+    stopBadge = run.status === 'time_limit' ? 'TIME CAP HIT' : run.status === 'stopped' ? 'MANUAL STOP' : 'WINDOW DONE';
+    stopBadgeCls = 'amber';
+    stopDetail = `No match across ${formatBigIntCompact(cumulativeKeysForRun(run))} real keys (${run.windowsCompleted} full window(s)). Book stays cached for instant resume.`;
   }
 
-  const bmCls = budget.advisoryLevel === 'within_budget' ? 'emerald' : 'amber';
-  const speedupLabel = budget.speedupVsBruteForce >= 1.5
-    ? `${Math.round(budget.speedupVsBruteForce).toLocaleString('en-US')}× vs brute-force`
-    : '1× (sequential O(W))';
-
   return `<div class="monitors-grid">
-    <article class="monitor-card" id="mm-stopping-monitor">
-      <div class="monitor-head">
-        <div>
-          <label>STOPPING CONDITION MONITOR</label>
-          <h4>Book-and-Meet early halt &amp; direct verify</h4>
-        </div>
-        <span class="mon-badge ${smCls}" id="sm-badge">${esc(smBadge)}</span>
+    <div class="monitor-card" id="mm-stopping-monitor">
+      <div class="mon-head">
+        <span class="mon-title">Stopping condition</span>
+        <span class="mon-badge ${stopBadgeCls}" id="sm-badge">${esc(stopBadge)}</span>
       </div>
-      <div class="stage-strip" aria-label="MITM stopping pipeline">
-        <span class="stage ${stages[0]}"><i>1</i>Book R₁=d₁·G</span>
-        <span class="stage ${stages[1]}"><i>2</i>Meet P−d₂·G</span>
-        <span class="stage ${stages[2]}"><i>3</i>Halt early</span>
-        <span class="stage ${stages[3]}"><i>4</i>Verify d·G=P</span>
-      </div>
-      <p class="monitor-text" id="sm-summary">${esc(smText)}</p>
-      <div class="monitor-kpis">
-        <span>Ops run <b id="sm-ops">${opsDone.toLocaleString('en-US')}</b></span>
-        <span>Remaining / saved <b id="sm-saved">${saved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)</b></span>
-      </div>
-    </article>
-    <article class="monitor-card" id="mm-budget-monitor" data-level="${esc(budget.advisoryLevel)}">
-      <div class="monitor-head">
-        <div>
-          <label>BUDGET, RAM &amp; KEYSPACE MONITOR</label>
-          <h4>Hard-stop window vs. full 2^${budget.effectiveSpaceBits} space</h4>
-        </div>
-        <span class="mon-badge ${bmCls}" id="bm-badge">${esc(budget.advisoryBadge)}</span>
+      <div class="mon-row"><span>Primary exit</span><code>R₁ = R_target → immediate halt</code></div>
+      <div class="mon-row"><span>Hash table</span><code>Lossless 64-bit fp + 256-bit d·G verify</code></div>
+      <div class="mon-row"><span>Window ops saved</span><b id="sm-saved">${opsSaved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)</b></div>
+      <p class="mon-note" id="sm-detail">${esc(stopDetail)}</p>
+    </div>
+    <div class="monitor-card" id="mm-budget-monitor">
+      <div class="mon-head">
+        <span class="mon-title">Budget &amp; RAM tradeoff</span>
+        <span class="mon-badge ${budget.advisoryLevel === 'within_budget' ? 'emerald' : 'amber'}" id="bm-badge">${esc(budget.advisoryBadge)}</span>
       </div>
       <div class="eta-compare">
-        <div>
-          <span>Deterministic hard stop</span>
+        <div class="eta-cell">
+          <span>HARD STOP ETA</span>
           <strong id="bm-hard-eta">${esc(hardEtaLabel(run, budget))}</strong>
-          <small id="bm-hard-sub">${esc(speedupLabel)} · ~${esc(formatBytes(budget.estimatedMemoryBytes))} RAM</small>
+          <small>Window / time cap</small>
         </div>
-        <div>
-          <span>Full 2^${budget.effectiveSpaceBits} space ETA</span>
+        <div class="eta-cell">
+          <span>FULL 2^${budget.effectiveSpaceBits} MITM</span>
           <strong id="bm-full-eta">${esc(fullSpaceEtaLabel(run, budget))}</strong>
-          <small>Window: ${esc(formatBigIntCompact(budget.windowWidth))} keys</small>
+          <small>O(√N) at live rate</small>
         </div>
       </div>
-      <p class="monitor-text" id="bm-advisory">${esc(budget.advisoryText)}</p>
-    </article>
-  </div>`;
-}
-
-function phaseTelemetryMarkup(run) {
-  const isSeq = run.strategy === 'hybrid_seq_addr';
-  const bookPct = run.bookSize > 0 ? Math.min(100, (run.bookBuilt / run.bookSize) * 100) : 100;
-  const meetPct = run.giantSteps > 0 ? Math.min(100, (run.giantChecked / run.giantSteps) * 100) : 0;
-  return `<div class="phase-grid">
-    <article class="phase-card">
-      <div class="phase-head">
-        <b>Phase 1 · The “Book” (R₁ = d₁·G)</b>
-        <span class="mon-badge ${isSeq ? 'emerald' : run.bookBuilt >= run.bookSize ? 'lime' : 'violet'}" id="ph-book-badge">${isSeq ? 'SKIPPED (O(1) RAM)' : `${bookPct.toFixed(1)}%`}</span>
-      </div>
-      <div class="mini-track"><div class="mini-fill" id="ph-book-fill" style="width:${isSeq ? 0 : bookPct.toFixed(2)}%"></div></div>
-      <dl class="phase-dl">
-        <div><dt>Indexed entries</dt><dd id="ph-book-count">${isSeq ? '0 (sequential)' : `${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')}`}</dd></div>
-        <div><dt>Est. Map RAM</dt><dd id="ph-book-ram">${esc(formatBytes(estimateBookMemoryBytes(run.bookBuilt)))}</dd></div>
-        <div><dt>Last d₁</dt><dd id="ph-book-d1">${isSeq ? '—' : esc(run.lastD1 || '0')}</dd></div>
-        <div><dt>Last R₁ key</dt><dd id="ph-book-key" title="${esc(run.lastBookHex || '')}">${esc(formatCompactHex(run.lastBookHex || '—', 12, 8))}</dd></div>
-      </dl>
-    </article>
-    <article class="phase-card">
-      <div class="phase-head">
-        <b>${isSeq ? 'Sequential walk (d·G)' : 'Phase 2 · Meet (P_red − d₂·G)'}</b>
-        <span class="mon-badge ${run.status === 'match' ? 'lime' : 'cyan'}" id="ph-meet-badge">${meetPct.toFixed(1)}%</span>
-      </div>
-      <div class="mini-track"><div class="mini-fill meet" id="ph-meet-fill" style="width:${meetPct.toFixed(2)}%"></div></div>
-      <dl class="phase-dl">
-        <div><dt>${isSeq ? 'Keys tested' : 'Giant steps (j)'}</dt><dd id="ph-meet-count">${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')}</dd></div>
-        <div><dt>Effective keys</dt><dd id="ph-meet-keys">${esc(formatBigIntCompact(keysCoveredForRun(run)))}</dd></div>
-        <div><dt>${isSeq ? 'Offset i' : 'Last d₂ = j·stride'}</dt><dd id="ph-meet-d2">${esc(formatBigIntCompact(run.lastD2 || '0'))}</dd></div>
-        <div><dt>Last R_target key</dt><dd id="ph-meet-key" title="${esc(run.lastMeetHex || run.lastPointHex || '')}">${esc(formatCompactHex(run.lastMeetHex || run.lastPointHex || '—', 12, 8))}</dd></div>
-      </dl>
-    </article>
-  </div>`;
-}
-
-function matchReceiptMarkup(receipt, { context = 'live' } = {}) {
-  if (!receipt) return '';
-  const { match, recombine, verify } = receipt.steps;
-  const badge = (ok, skipped = false) => skipped
-    ? '<span class="mon-badge amber">PENDING TARGET</span>'
-    : ok
-      ? '<span class="mon-badge lime">PASS</span>'
-      : '<span class="mon-badge red">FAIL</span>';
-
-  return `<div class="finishline-card" id="${context === 'live' ? 'mitm-finishline' : 'verifier-receipt'}" data-status="${esc(receipt.status)}">
-    <div class="finishline-head">
-      <div>
-        <label>ALGEBRAIC MITM FINISH LINE · 3-STEP VERIFICATION</label>
-        <h4>${receipt.verified ? 'Verified match — R₁ = R_target and d · G = P_target' : receipt.status === 'mismatch' ? 'Verification mismatch — R₁ ≠ R_target or d · G ≠ P_target' : receipt.status === 'invalid' ? 'Invalid scalar (0 mod N)' : 'Scalar recombined — supply P_target or address to verify'}</h4>
-      </div>
-      <div class="button-row">
-        ${context === 'live' ? `<button class="button small ghost" type="button" data-action="inspect-in-verifier">Inspect in verifier →</button>` : `<button class="button small" type="button" data-action="export-verifier-receipt">Export receipt JSON</button>`}
-      </div>
+      <p class="mon-note" id="bm-advisory">${esc(budget.advisoryText)}</p>
     </div>
-    <ol class="finishline-steps">
-      <li class="${match.passed ? 'ok' : 'fail'}">
-        <div class="fl-step-head"><b>1. MATCH &amp; STOP — Confirm R₁ = d₁·G equals R_target = P_reduced − d₂·G</b>${badge(match.passed, match.meetConfirmed === null && context !== 'live')}</div>
-        <p>${esc(match.detail)}</p>
-        ${receipt.r1Key ? `<div class="kv-grid">
-          <div class="kv-row"><div><label>Book point R₁ = d₁·G (compressed)</label><code>${esc(receipt.r1Key)}</code></div></div>
-          ${receipt.rTargetKey ? `<div class="kv-row"><div><label>Target point R_target = P_red − d₂·G (compressed)</label><code>${esc(receipt.rTargetKey)}</code></div></div>` : ''}
-        </div>` : ''}
+  </div>`;
+}
+
+function phaseCardsMarkup(run) {
+  const isSeq = (run?.strategy ?? state.strategy) === 'hybrid_seq_addr';
+  const bookBuilt = run?.bookBuilt ?? 0;
+  const bookSize = run?.bookSize ?? (safeCurrentOptions().ok ? safeCurrentOptions().options.bookSize : DEFAULT_BOOK_SIZE);
+  const giantChecked = run?.giantChecked ?? 0;
+  const giantSteps = run?.giantSteps ?? (safeCurrentOptions().ok ? safeCurrentOptions().options.giantSteps : DEFAULT_GIANT_STEPS);
+  const bookPct = bookSize > 0 ? Math.min(100, (bookBuilt / bookSize) * 100) : 0;
+  const meetPct = giantSteps > 0 ? Math.min(100, (giantChecked / giantSteps) * 100) : 0;
+  const workers = run?.workers ?? (safeCurrentOptions().ok ? safeCurrentOptions().options.workers : DEFAULT_WORKERS);
+  const perRam = formatBytes(estimateCompactBookBytes(bookBuilt || bookSize));
+  const totalRam = formatBytes(estimateCompactBookBytes(bookBuilt || bookSize) * workers);
+
+  const rangeObj = run?.rangeHex ?? (safeCurrentOptions().ok ? computeScalarRangeHex(safeCurrentOptions().options) : null);
+
+  return `${rangeObj ? `<div class="range-box" id="live-range-box">
+    <div class="range-box-head">
+      <span>Exact 256-bit scalar interval ${run?.status === 'running' ? 'scanning now' : run ? 'last scanned' : 'configured'}</span>
+      <span id="live-range-meta">${run ? `Win #${run.currentWindowIndex + 1} · ${run.direction} · ${run.activeCandidateLabel || 'primary'}` : 'Ready'}</span>
+    </div>
+    <div class="range-box-line"><span>MIN</span><code id="live-range-min">${esc(rangeObj.minHex)}</code></div>
+    <div class="range-box-line"><span>MAX</span><code id="live-range-max">${esc(rangeObj.maxHex)}</code></div>
+  </div>` : ''}
+  <div class="phase-grid">
+    <div class="phase-card ${run?.phase === 'book' || run?.phase === 'broadcast' ? 'active-book' : ''}" id="pc-book">
+      <div class="pc-head">
+        <span class="pc-tag book">PHASE 1 · COMPACT BOOK</span>
+        <span class="pc-stat" id="pc-book-stat">${isSeq ? 'Skipped (O(1) RAM)' : `${bookBuilt.toLocaleString('en-US')} / ${bookSize.toLocaleString('en-US')}${run?.bookReused ? ' · HOT' : ''}`}</span>
+      </div>
+      <div class="mini-track"><div class="mini-fill book" id="pc-book-fill" style="width:${isSeq ? 0 : bookPct.toFixed(2)}%"></div></div>
+      <div class="kv"><span>Formula</span><code>${isSeq ? 'None — sequential scan' : 'R₁ = d₁ · G  (0 ≤ d₁ < B)'}</code></div>
+      <div class="kv"><span>Latest entry</span><code id="pc-book-pt">${esc(run?.lastBookHex ? formatCompactHex(run.lastBookHex, 14, 10) : '—')}</code></div>
+      <div class="kv"><span>Typed-array RAM</span><code id="pc-book-ram">${isSeq ? '0 B' : `${perRam}/W · ${totalRam} total`}</code></div>
+      <div class="kv"><span>Build time</span><code id="pc-book-time">${isSeq ? '—' : run?.bookReused ? '0.00 s (cached reuse!)' : run?.bookElapsedMs ? formatDuration(run.bookElapsedMs) : '—'}</code></div>
+    </div>
+    <div class="phase-card ${run?.phase === 'meet' && run?.status === 'running' ? 'active-meet' : ''}" id="pc-meet">
+      <div class="pc-head">
+        <span class="pc-tag meet">${isSeq ? 'SEQUENTIAL SWEEP' : `PHASE 2 · MEET (×${workers}W)`}</span>
+        <span class="pc-stat" id="pc-meet-stat">${giantChecked.toLocaleString('en-US')} / ${giantSteps.toLocaleString('en-US')}</span>
+      </div>
+      <div class="mini-track"><div class="mini-fill meet" id="pc-meet-fill" style="width:${meetPct.toFixed(2)}%"></div></div>
+      <div class="kv"><span>Formula</span><code>${isSeq ? 'P_i = (base + i) · G' : 'R_target = P_red − (j · S) · G'}</code></div>
+      <div class="kv"><span>Latest point</span><code id="pc-meet-pt">${esc(run?.lastMeetHex ? formatCompactHex(run.lastMeetHex, 14, 10) : '—')}</code></div>
+      <div class="kv"><span>Offset d₂</span><code id="pc-meet-d2">${esc(run?.lastD2 ?? '0')}</code></div>
+      <div class="kv"><span>Windows done</span><code id="pc-meet-wins">${run ? `${run.windowsCompleted} (${formatBigIntCompact(cumulativeKeysForRun(run))} keys)` : '0'}</code></div>
+    </div>
+  </div>`;
+}
+
+function receiptMarkup(receipt, idPrefix = 'live') {
+  if (!receipt) return '';
+  const ok = receipt.verified;
+  const s1 = receipt.steps?.match;
+  const s2 = receipt.steps?.recombine;
+  const s3 = receipt.steps?.verify;
+  return `<div class="finishline ${ok ? 'verified' : 'warn'}" id="${idPrefix}-finishline">
+    <div class="fl-head">
+      <span class="fl-badge ${ok ? 'ok' : 'err'}">${ok ? '✓ 3-STEP RECEIPT VERIFIED' : receipt.status.toUpperCase()}</span>
+      <span class="fl-sub">${esc(receipt.reason)}</span>
+    </div>
+    <ol class="fl-steps">
+      <li class="fl-step ${s1?.passed ? 'pass' : 'fail'}">
+        <div class="fl-step-title"><span>1. MATCH &amp; STOP</span><b>${s1?.meetConfirmed === true ? 'R₁ = R_target ✓' : s1?.meetConfirmed === false ? 'MISMATCH ✗' : 'COMPUTED'}</b></div>
+        <div class="fl-step-body">${esc(s1?.detail || '')}</div>
+        <div class="fl-kv"><span>R₁ = d₁·G</span><code>${esc(formatCompactHex(receipt.r1Key || '', 18, 12))}</code></div>
+        ${receipt.rTargetKey ? `<div class="fl-kv"><span>P_red − d₂·G</span><code>${esc(formatCompactHex(receipt.rTargetKey, 18, 12))}</code></div>` : ''}
       </li>
-      <li class="${recombine.passed ? 'ok' : 'fail'}">
-        <div class="fl-step-head"><b>2. RECOMBINE — ${esc(recombine.formula || 'd = base + d₁ + d₂ mod N')}</b>${badge(recombine.passed)}</div>
-        <p>${esc(recombine.detail)}</p>
-        <div class="kv-grid">
-          <div class="kv-row"><div><label>Components · base / d₁ (Book) / d₂ (Meet)${receipt.suffix ? ` / suffix (${receipt.suffix.bits}b)` : ''}</label><code>base=${esc(receipt.base)} · d₁=${esc(receipt.d1)} · d₂=${esc(receipt.d2)}${receipt.suffix ? ` · suffix=${esc(receipt.suffix.hex)}` : ''}</code></div></div>
-          <div class="kv-row"><div><label>Private scalar d (decimal)</label><code>${esc(receipt.scalarDecimal)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.scalarDecimal)}">Copy</button></div>
-          <div class="kv-row"><div><label>32-byte hex private key (sensitive — keep secret)</label><code>${esc(receipt.scalarHex)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.scalarHex)}">Copy</button></div>
-        </div>
+      <li class="fl-step ${s2?.passed ? 'pass' : 'fail'}">
+        <div class="fl-step-title"><span>2. RECOMBINE d</span><b>${esc(s2?.formula || 'd = d₁ + d₂ mod N')}</b></div>
+        <div class="fl-step-body">d₁ = <code>${esc(receipt.d1)}</code> · d₂ = <code>${esc(receipt.d2)}</code> · base = <code>${esc(receipt.base)}</code>${receipt.suffix ? ` · suffix = <code>${esc(receipt.suffix.hex)}</code> (${receipt.suffix.bits}b)` : ''}</div>
+        <div class="fl-kv"><span>Private key d (hex)</span><code>${esc(receipt.scalarHex)}</code></div>
+        <div class="fl-kv"><span>Private key d (dec)</span><code>${esc(receipt.scalarDecimal)}</code></div>
       </li>
-      <li class="${verify.passed ? 'ok' : verify.skipped ? 'pending' : 'fail'}">
-        <div class="fl-step-head"><b>3. VERIFY — Reconstruct d · G and check EIP-55 address</b>${badge(verify.passed, verify.skipped)}</div>
-        <p>${esc(verify.detail)}</p>
-        ${receipt.derivedAddress ? `<div class="kv-grid">
-          <div class="kv-row"><div><label>Derived d · G (compressed)</label><code>${esc(receipt.derivedPublicKeyCompressed)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedPublicKeyCompressed)}">Copy</button></div>
-          <div class="kv-row"><div><label>Derived d · G (uncompressed)</label><code>${esc(receipt.derivedPublicKeyUncompressed)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedPublicKeyUncompressed)}">Copy</button></div>
-          <div class="kv-row"><div><label>Derived EIP-55 address · Keccak-256(X‖Y)[12:]</label><code>${esc(receipt.derivedAddress)}</code></div><button class="button small ghost" type="button" data-copy="${esc(receipt.derivedAddress)}">Copy</button></div>
-        </div>` : ''}
+      <li class="fl-step ${s3?.passed ? 'pass' : s3?.skipped ? 'skip' : 'fail'}">
+        <div class="fl-step-title"><span>3. VERIFY d · G = P_target</span><b>${s3?.passed ? 'CONFIRMED ✓' : s3?.skipped ? 'NO TARGET' : 'MISMATCH ✗'}</b></div>
+        <div class="fl-step-body">${esc(s3?.detail || '')}</div>
+        ${receipt.derivedAddress ? `<div class="fl-kv"><span>EIP-55 address</span><code>${esc(receipt.derivedAddress)}</code></div>` : ''}
+        ${receipt.derivedPublicKeyCompressed ? `<div class="fl-kv"><span>Compressed pubkey</span><code>${esc(formatCompactHex(receipt.derivedPublicKeyCompressed, 20, 12))}</code></div>` : ''}
       </li>
     </ol>
+    ${receipt.scalarHex ? `<div class="button-row" style="margin-top:10px">
+      <button class="button ghost" type="button" data-copy="${esc(receipt.scalarHex)}">Copy hex scalar</button>
+      <button class="button ghost" type="button" data-copy="${esc(receipt.scalarDecimal)}">Copy decimal scalar</button>
+      ${idPrefix === 'live' ? `<button class="button ghost" type="button" data-action="open-in-verifier">Inspect in Match verifier →</button>` : ''}
+    </div>` : ''}
   </div>`;
 }
 
 function postProcessingMarkup(run) {
   if (!run || run.status === 'running') return '';
   const report = run.postProcessing || buildMitmPostProcessingReport(run);
-  const tone = run.status === 'match' ? 'lime' : run.status === 'error' ? 'red' : 'amber';
-  const canAdvance = run.status === 'exhausted' || run.status === 'time_limit' || run.status === 'stopped';
-  return `<section class="postproc-panel" id="mitm-postproc" data-tone="${tone}">
+  return `<div class="postproc" id="mitm-postproc">
     <div class="postproc-head">
       <div>
-        <label>AUTOMATIC POST-PROCESSING · ${esc(report.stopCode)}</label>
+        <span class="pp-code">${esc(report.stopCode)}</span>
         <h4>${esc(report.stopTitle)}</h4>
       </div>
-      <div class="button-row">
-        ${canAdvance ? `<button class="button small primary" type="button" data-action="advance-offset" data-next-offset="${esc(report.checkpoint.nextResumeOffset)}">Advance offset →</button>` : ''}
-        <button class="button small" type="button" data-action="export-postproc">Export post-processing JSON</button>
-        <button class="button small ghost" type="button" data-action="copy-postproc">Copy summary</button>
-      </div>
+      <span class="pp-meta">${esc(formatDuration(report.elapsedMs))} · ${formatRate(report.ratePerSec)} · ${report.workers}W</span>
     </div>
-    <p class="postproc-detail">${esc(report.nextAction)}</p>
     <div class="postproc-grid">
-      <div><span>Halt mode</span><strong>${report.haltedEarly ? 'Early halt (ops saved)' : 'Full window cap'}</strong></div>
-      <div><span>Book entries built</span><strong>${report.bookBuilt.toLocaleString('en-US')} / ${report.bookSize.toLocaleString('en-US')} (${esc(report.estimatedBookRam)})</strong></div>
-      <div><span>Giant steps checked</span><strong>${report.giantChecked.toLocaleString('en-US')} / ${report.giantSteps.toLocaleString('en-US')}</strong></div>
-      <div><span>EC ops saved</span><strong>${report.opsSaved.toLocaleString('en-US')} (${report.budgetSavedPercent.toFixed(1)}%)</strong></div>
-      <div><span>Effective keys covered</span><strong>${esc(report.keysCoveredDisplay)} / ${esc(report.windowWidthDisplay)}</strong></div>
-      <div><span>Effective keyspace</span><strong>2^${report.effectiveSpaceBits}</strong></div>
-      <div><span>Book setup time</span><strong>${formatDuration(report.bookElapsedMs)}</strong></div>
-      <div><span>Throughput</span><strong>${formatRate(report.ratePerSec)}</strong></div>
+      <div><span>Real keys proven</span><b>${esc(report.keysCoveredDisplay)}</b></div>
+      <div><span>Total EC ops run</span><b>${report.totalOpsExecuted.toLocaleString('en-US')}</b></div>
+      <div><span>Windows / cands</span><b>${report.windowsCompleted} / ${report.candidatesTested}</b></div>
+      <div><span>Next resume offset</span><code>${esc(formatBigIntCompact(BigInt(report.checkpoint.nextResumeOffset)))}</code></div>
     </div>
-    <div class="postproc-checkpoint">
-      <span>Checkpoint · start <code>${esc(formatBigIntCompact(report.checkpoint.startOffset))}</code> · next resume offset <code>${esc(report.checkpoint.nextResumeOffset)}</code>${report.checkpoint.suffixHex ? ` · suffix <code>${esc(report.checkpoint.suffixHex)}</code>` : ''}</span>
-      <span>stride <code>${esc(report.checkpoint.stride)}</code></span>
+    <p class="pp-note">${esc(report.nextAction)}</p>
+    <div class="button-row">
+      ${run.status !== 'match' ? `<button class="button primary" type="button" data-action="advance-offset" title="Set start offset to ${esc(report.checkpoint.nextResumeOffset)} (keeps Book hot!)">Advance offset →</button>` : ''}
+      <button class="button ghost" type="button" data-action="export-checkpoint">Save checkpoint JSON</button>
+      <button class="button ghost" type="button" data-action="export-report-json">Export report JSON</button>
+      <button class="button ghost" type="button" data-action="copy-report-text">Copy summary</button>
     </div>
-  </section>`;
+  </div>`;
 }
 
 function outcomeMarkup(run) {
+  const monitors = monitorsMarkup(run);
+  const phases = phaseCardsMarkup(run);
   if (!run) {
-    return `${monitorsMarkup(null)}
-    <div class="empty">
-      <div>
-        <div class="empty-icon">M</div>
-        <h3>Ready for Meet-in-the-Middle &amp; Hybrid search</h3>
-        <p>Paste a secp256k1 public key (and optional Ethereum address) on the left, choose <strong>Hybrid · Last 64 bits</strong>, <strong>Known suffix</strong>, or <strong>Pure MITM</strong> — or click <strong>Synthetic in-window target</strong> to verify a real <code>d = d₁ + d₂</code> collision live in milliseconds.</p>
-      </div>
-    </div>`;
-  }
-
-  let banner = '';
-  if (run.status === 'running') {
-    banner = `<div class="outcome-banner">
-      <div>
-        <label>ACTIVE WEB WORKER · ${esc(run.strategyTitle.toUpperCase())}</label>
-        <strong>${run.stopping ? 'Stopping after current chunk → post-processing…' : run.phase === 'book' ? 'Phase 1: building baby-step Book R₁ = d₁·G…' : 'Phase 2: meeting target via R_target = P_reduced − d₂·G…'}</strong>
-        <p>Target: <code>${esc(run.targetLabel)}</code> · Window: ${esc(formatBigIntCompact(run.windowWidth))} keys · Auto-halts instantly on first match.</p>
-      </div>
-      <span class="panel-tag">${run.phase === 'book' ? 'PHASE 1 · BOOK' : 'PHASE 2 · MEET'}</span>
-    </div>`;
-  } else if (run.status === 'match') {
-    const saved = Math.max(0, run.totalOpsBudget - (run.bookBuilt + run.giantChecked));
-    banner = `<div class="outcome-banner match">
-      <div>
-        <label>VERIFIED MITM MATCH · EARLY HALT → d × G = P</label>
-        <strong>Solved in ${formatDuration(run.elapsedMs)} (${(run.bookBuilt + run.giantChecked).toLocaleString('en-US')} EC ops across ${esc(formatBigIntCompact(keysCoveredForRun(run)))} keys)</strong>
-        <p>Matched <code>d₁ = ${esc(run.d1)}</code> + <code>d₂ = ${esc(run.d2)}</code> · Skipped ${saved.toLocaleString('en-US')} remaining ops.</p>
-      </div>
-      <button class="button small" type="button" data-action="export-current">Export JSON</button>
-    </div>
-    ${matchReceiptMarkup(run.receipt, { context: 'live' })}`;
-  } else if (run.status === 'exhausted') {
-    banner = `<div class="outcome-banner warn">
-      <div>
-        <label>HARD STOP · WINDOW EXHAUSTED · POST-PROCESSING READY</label>
-        <strong>No match in ${esc(formatBigIntCompact(run.windowWidth))} keys (${run.totalOpsBudget.toLocaleString('en-US')} EC ops)</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. No placeholder key is returned — advance the offset below to check the next window.</p>
-      </div>
-      <button class="button small" type="button" data-action="export-current">Export JSON</button>
-    </div>`;
-  } else if (run.status === 'time_limit') {
-    banner = `<div class="outcome-banner warn">
-      <div>
-        <label>HARD STOP · WALL-CLOCK TIME BUDGET REACHED</label>
-        <strong>Stopped at ${run.maxSeconds}s (${esc(formatBigIntCompact(keysCoveredForRun(run)))} effective keys covered)</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} at ${formatRate(run.ratePerSec)}. Checkpoint &amp; next resume offset recorded below.</p>
-      </div>
-      <button class="button small" type="button" data-action="export-current">Export JSON</button>
-    </div>`;
-  } else if (run.status === 'stopped') {
-    banner = `<div class="outcome-banner warn">
-      <div>
-        <label>MANUAL STOP · POST-PROCESSING READY</label>
-        <strong>Stopped after ${(run.bookBuilt + run.giantChecked).toLocaleString('en-US')} / ${run.totalOpsBudget.toLocaleString('en-US')} EC ops</strong>
-        <p>Elapsed ${formatDuration(run.elapsedMs)} · Effective keys checked: ${esc(formatBigIntCompact(keysCoveredForRun(run)))}.</p>
-      </div>
-      <button class="button small" type="button" data-action="export-current">Export JSON</button>
-    </div>`;
-  } else if (run.status === 'error') {
-    banner = `<div class="outcome-banner error">
-      <div>
-        <label>WORKER ERROR</label>
-        <strong>Scan halted</strong>
-        <p>${esc(run.message)}</p>
-      </div>
-    </div>`;
-  }
-
-  return `${banner}${monitorsMarkup(run)}${postProcessingMarkup(run)}${phaseTelemetryMarkup(run)}
+    return `${monitors}${phases}
     <div class="formula-note">
-      <strong>Strided MITM invariant:</strong> Naive <code>d = d₁ + d₂</code> with <code>d₁, d₂ ∈ [0, B)</code> only spans <code>[0, 2B)</code> redundantly. Stepping <code>d₂ = j · B</code> spans the full <code>B × M</code> interval with zero overlap in <code>B + M</code> point ops. For known hex suffixes (<code>s</code> bits), <code>P_red = (2ˢ)⁻¹ · (P_target − suffix·G) mod N</code> directly shrinks the effective key space by <code>2ˢ</code>.
+      <strong>v2 Real-Scan Acceleration:</strong> The Book <code>R₁ = d₁·G</code> uses a compact open-addressing <code>BigUint64Array</code> + <code>Uint32Array</code> table (~<code>4×</code> less RAM than JS <code>Map</code>) and stays <strong>cached hot</strong> inside your <code>${DETECTED_CORES}</code>-core Web Worker pool across auto-advance windows and batch candidate lists — zero Book rebuild time between consecutive windows.
     </div>`;
+  }
+  return `${monitors}${phases}${run.status === 'match' ? receiptMarkup(run.receipt, 'live') : ''}${postProcessingMarkup(run)}`;
 }
 
 function scannerTabMarkup(validation) {
   const busy = isRunning();
-  const activeStrat = MITM_STRATEGIES.find((s) => s.id === state.strategy) || MITM_STRATEGIES[0];
   const parsedOpts = safeCurrentOptions();
   const o = parsedOpts.ok ? parsedOpts.options : null;
+  const activeStrat = MITM_STRATEGIES.find((s) => s.id === state.strategy) || MITM_STRATEGIES[0];
   const isSeq = state.strategy === 'hybrid_seq_addr';
   const curBook = Number(String(state.bookSize).replace(/[,\s_]/g, ''));
   const curGiant = Number(String(state.giantSteps).replace(/[,\s_]/g, ''));
   const curBits = Number(String(state.lastBits).replace(/[,\s_]/g, ''));
-  const curSecStr = String(state.maxSeconds ?? '').trim().replace(/[,\s_]/g, '');
-  const curSec = curSecStr && curSecStr !== '0' ? Number(curSecStr) : null;
-
-  let strategyFields = '';
-  if (state.strategy === 'hybrid_low_bits' || state.strategy === 'hybrid_seq_addr') {
-    strategyFields = `<div class="field">
-        <label for="last-bits">Unknown low-bit tail width k (default: 64 bits → tests d mod 2⁶⁴)</label>
-        <input id="last-bits" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.lastBits)}" ${busy ? 'disabled' : ''}>
-        <div class="preset-row">
-          ${LAST_BITS_PRESETS.map((b) => `<button class="preset-pill ${curBits === b ? 'active' : ''}" type="button" data-bits-preset="${b}" ${busy ? 'disabled' : ''}>${b}-bit</button>`).join('')}
-        </div>
-      </div>
-      <div class="field-row">
-        <div class="field">
-          <label for="upper-prefix">Assumed upper prefix (${Math.max(0, 256 - (Number.isFinite(curBits) ? curBits : 64))}b)</label>
-          <input id="upper-prefix" type="text" spellcheck="false" autocomplete="off" placeholder="0x0" value="${esc(state.upperPrefix)}" ${busy ? 'disabled' : ''}>
-          <small>Upper bits shifted by <code>2^k</code>.</small>
-        </div>
-        <div class="field">
-          <label for="start-offset">Window start offset</label>
-          <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
-          <small>Starting low scalar inside <code>[0, 2^k)</code>.</small>
-        </div>
-      </div>`;
-  } else if (state.strategy === 'hybrid_suffix') {
-    strategyFields = `<div class="field-row">
-        <div class="field">
-          <label for="suffix-hex">Known hex suffix (e.g. 0xAAAA)</label>
-          <input id="suffix-hex" type="text" spellcheck="false" autocomplete="off" placeholder="0xaaaa" value="${esc(state.suffixHex)}" ${busy ? 'disabled' : ''}>
-          <small>Reduces keyspace from <code>2²⁵⁶</code> to <code>2^(256−4·len)</code>.</small>
-        </div>
-        <div class="field">
-          <label for="start-offset">High-part start offset</label>
-          <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
-          <small>Starting index for <code>high = d >> s</code>.</small>
-        </div>
-      </div>`;
-  } else {
-    strategyFields = `<div class="field">
-        <label for="start-offset">Base anchor scalar (decimal or 0x…)</label>
-        <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
-        <small>Searches <code>d = base + d₁ + j · stride</code> across the full secp256k1 group.</small>
-      </div>`;
+  const curMidBits = Number(String(state.middleBits).replace(/[,\s_]/g, ''));
+  const curSec = state.maxSeconds.trim() === '' ? null : Number(state.maxSeconds.trim());
+  const curAuto = Number(String(state.autoWindows).replace(/[,\s_]/g, ''));
+  const curWorkers = Number(String(state.workers).replace(/[,\s_]/g, ''));
+  const cache = poolCacheSummary();
+  const rangePreview = o ? computeScalarRangeHex(o) : null;
+  const batchKind = state.strategy === 'hybrid_suffix' ? 'suffix' : 'prefix';
+  const showBatch = state.strategy !== 'pure_mitm';
+  const batchCount = o?.batchCandidates?.length || 1;
+  const workerOptions = [];
+  for (let w = 1; w <= Math.min(MAX_WORKERS, Math.max(4, DETECTED_CORES)); w += 1) {
+    workerOptions.push(w);
+  }
+  if (!workerOptions.includes(curWorkers) && curWorkers >= 1 && curWorkers <= MAX_WORKERS) {
+    workerOptions.push(curWorkers);
   }
 
   return `<div class="grid" role="tabpanel" aria-labelledby="tab-scanner">
-    <section class="panel" id="mitm-scanner-controls">
+    <section class="panel">
       <div class="panel-head">
-        <div><h3>Target &amp; strategy setup</h3><p>Browser-local Web Worker · inputs start blank.</p></div>
-        <button class="link-btn" type="button" data-action="generate-synthetic" ${busy ? 'disabled' : ''}>Synthetic in-window target</button>
+        <div><h3>MITM &amp; Hybrid target configuration</h3><p>Real <code>secp256k1</code> arithmetic · inputs start blank · offline.</p></div>
+        <span class="panel-tag">${isSeq ? 'ADDRESS OR PUBKEY' : 'PUBKEY P_TARGET'}</span>
       </div>
       <div class="panel-body">
-        <div class="strategy-grid" role="radiogroup" aria-label="MITM attack strategy">
+        <div class="strategy-grid" role="radiogroup" aria-label="Attack strategy">
           ${MITM_STRATEGIES.map((s) => `<label class="strategy-opt ${state.strategy === s.id ? 'active' : ''}">
-            <input type="radio" name="mitm-strategy" value="${esc(s.id)}" ${state.strategy === s.id ? 'checked' : ''} ${busy ? 'disabled' : ''}>
-            <span><b>${esc(s.shortLabel)}</b><small>${s.id === 'hybrid_low_bits' ? 'd mod 2⁶⁴ window' : s.id === 'hybrid_suffix' ? 'Ends in 0xAAAA…' : s.id === 'pure_mitm' ? 'Book + Meet split' : 'Address-only O(W)'}</small></span>
+            <input type="radio" name="mitm-strategy" value="${s.id}" ${state.strategy === s.id ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+            <span><b>${esc(s.shortLabel)}</b><small>${s.id === 'hybrid_low_bits' ? 'd = (prefix << k) + low' : s.id === 'hybrid_suffix' ? 'd = (high << s) + suffix' : s.id === 'hybrid_middle' ? 'prefix + [mid] + suffix' : s.id === 'pure_mitm' ? 'd = base + d₁ + j·S' : 'O(W) address-only'}</small></span>
           </label>`).join('')}
         </div>
         <div class="strategy-summary">${esc(activeStrat.summary)}</div>
+
         <div class="field">
           <div class="field-head">
-            <label for="target-address">Ethereum address ${isSeq ? '' : '(optional)'}</label>
-            <button class="link-btn" type="button" data-action="derive-address" ${busy ? 'disabled' : ''}>Derive from pubkey</button>
+            <label for="target-address">Ethereum address ${isSeq ? '(required if no pubkey)' : '(optional cross-check)'}</label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="link-btn" type="button" data-action="load-synthetic" ${busy ? 'disabled' : ''}>Synthetic in-window target</button>
+              <button class="link-btn" type="button" data-action="import-checkpoint" ${busy ? 'disabled' : ''}>Load checkpoint</button>
+              <input type="file" id="checkpoint-file-input" accept="application/json,.json" hidden>
+            </div>
           </div>
-          <input id="target-address" type="text" spellcheck="false" autocomplete="off" placeholder="0x…" value="${esc(state.addressInput)}" ${busy ? 'disabled' : ''}>
+          <input id="target-address" type="text" spellcheck="false" autocomplete="off" placeholder="0x… (40 hex chars, EIP-55 checked)" value="${esc(state.addressInput)}" ${busy ? 'disabled' : ''}>
         </div>
+
         <div class="field">
-          <label for="target-pubkey">secp256k1 public key P_target ${isSeq ? '(optional)' : ''}</label>
-          <textarea id="target-pubkey" spellcheck="false" autocomplete="off" placeholder="0x04… (65-byte uncompressed) or 0x02/0x03… (33-byte compressed)" ${busy ? 'disabled' : ''}>${esc(state.publicKeyInput)}</textarea>
+          <label for="target-pubkey">secp256k1 public key P_target ${isSeq ? '(optional — accelerates checks)' : '(required — 0x02/0x03 or 0x04)'}</label>
+          <textarea id="target-pubkey" spellcheck="false" autocomplete="off" placeholder="Paste uncompressed (0x04…, 130 hex) or compressed (0x02/0x03…, 66 hex) public key" ${busy ? 'disabled' : ''}>${esc(state.publicKeyInput)}</textarea>
         </div>
-        <div class="validation-box${validation.tone === 'idle' ? '' : ` ${validation.tone}`}" id="target-validation" role="status" aria-live="polite">
+
+        <div class="validation-box ${validation.tone === 'idle' ? '' : validation.tone}" id="target-validation">
           <strong>${esc(validation.title)}</strong>
           <span>${esc(validation.message)}</span>
         </div>
-        ${strategyFields}
-        ${!isSeq ? `<div class="field">
+
+        ${state.strategy === 'hybrid_low_bits' || state.strategy === 'hybrid_seq_addr' ? `<div class="field">
+          <label for="last-bits">Lower unknown bit width k (4–256)</label>
+          <input id="last-bits" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.lastBits)}" ${busy ? 'disabled' : ''}>
+          <div class="preset-row">
+            ${LAST_BITS_PRESETS.map((b) => `<button class="preset-pill ${curBits === b ? 'active' : ''}" type="button" data-bits-preset="${b}" ${busy ? 'disabled' : ''}>${b}b</button>`).join('')}
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="upper-prefix">Fixed upper prefix (256 − k bits)</label>
+            <input id="upper-prefix" type="text" spellcheck="false" autocomplete="off" placeholder="0x0" value="${esc(state.upperPrefix)}" ${busy ? 'disabled' : ''}>
+          </div>
+          <div class="field">
+            <label for="start-offset">Start offset inside 2^k</label>
+            <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
+          </div>
+        </div>` : ''}
+
+        ${state.strategy === 'hybrid_suffix' ? `<div class="field-row">
+          <div class="field">
+            <label for="suffix-hex">Known hex suffix (e.g. 0xAAAA)</label>
+            <input id="suffix-hex" type="text" spellcheck="false" autocomplete="off" placeholder="0xaaaa" value="${esc(state.suffixHex)}" ${busy ? 'disabled' : ''}>
+          </div>
+          <div class="field">
+            <label for="start-offset">High-part start offset</label>
+            <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
+          </div>
+        </div>` : ''}
+
+        ${state.strategy === 'hybrid_middle' ? `<div class="field-row-3">
+          <div class="field">
+            <label for="upper-prefix">Known upper prefix</label>
+            <input id="upper-prefix" type="text" spellcheck="false" autocomplete="off" placeholder="0x0" value="${esc(state.upperPrefix)}" ${busy ? 'disabled' : ''}>
+          </div>
+          <div class="field">
+            <label for="middle-bits">Middle bits m</label>
+            <input id="middle-bits" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.middleBits)}" ${busy ? 'disabled' : ''}>
+          </div>
+          <div class="field">
+            <label for="suffix-hex">Known suffix hex</label>
+            <input id="suffix-hex" type="text" spellcheck="false" autocomplete="off" placeholder="0xaaaa" value="${esc(state.suffixHex)}" ${busy ? 'disabled' : ''}>
+          </div>
+        </div>
+        <div class="preset-row" style="margin:-6px 0 11px">
+          ${[16, 24, 32, 40, 48, 64].map((m) => `<button class="preset-pill ${curMidBits === m ? 'active' : ''}" type="button" data-mid-preset="${m}" ${busy ? 'disabled' : ''}>mid ${m}b</button>`).join('')}
+        </div>
+        <div class="field">
+          <label for="start-offset">Middle start offset inside 2^m</label>
+          <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
+        </div>` : ''}
+
+        ${state.strategy === 'pure_mitm' ? `<div class="field">
+          <label for="start-offset">Base scalar anchor (decimal or 0x hex)</label>
+          <input id="start-offset" type="text" spellcheck="false" autocomplete="off" placeholder="0 or 0x…" value="${esc(state.startOffset)}" ${busy ? 'disabled' : ''}>
+        </div>` : ''}
+
+        ${showBatch ? `<details class="advanced" id="batch-details" ${state.batchOpen || state.batchList.trim() ? 'open' : ''} style="margin-bottom:13px">
+          <summary>Batch candidate ${batchKind === 'suffix' ? 'suffixes' : 'prefixes'} (${batchCount} queued · max ${MAX_BATCH_CANDIDATES}, reuses 1 cached Book)</summary>
+          <div class="field" style="margin-bottom:0;margin-top:8px">
+            <label for="mm-batch-list">Optional comma or newline list of ${batchKind === 'suffix' ? 'hex suffixes (e.g. 0xaaaa, 0xbeef, 0xdead)' : 'upper prefixes (e.g. 0x0, 0x1, 0xdeadbeef)'}</label>
+            <textarea id="mm-batch-list" rows="2" spellcheck="false" autocomplete="off" placeholder="${batchKind === 'suffix' ? 'Leave blank to use single suffix above' : 'Leave blank to use single prefix above'}" ${busy ? 'disabled' : ''}>${esc(state.batchList)}</textarea>
+          </div>
+        </details>` : ''}
+
+        ${!isSeq ? `<div class="field" style="margin-bottom:8px">
+          <label>Quick window presets (auto-sets B × M)</label>
+          <div class="preset-window-row">
+            ${WINDOW_PRESETS.map((wp) => `<button class="preset-win-btn" type="button" data-win-book="${wp.bookSize}" data-win-giant="${wp.giantSteps}" ${busy ? 'disabled' : ''}>${esc(wp.label)}</button>`).join('')}
+          </div>
+        </div>
+        <div class="field">
           <label for="book-size">Book size B — d₁ entries (max: ${MAX_BOOK_SIZE.toLocaleString('en-US')})</label>
           <input id="book-size" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.bookSize)}" ${busy ? 'disabled' : ''}>
           <div class="preset-row">
-            ${BOOK_PRESETS.map((p) => `<button class="preset-pill ${curBook === p ? 'active' : ''}" type="button" data-book-preset="${p}" ${busy ? 'disabled' : ''}>${p >= 1024 ? `${p / 1024}K` : p}</button>`).join('')}
+            ${BOOK_PRESETS.map((p) => `<button class="preset-pill ${curBook === p ? 'active' : ''}" type="button" data-book-preset="${p}" ${busy ? 'disabled' : ''}>${formatPresetCount(p)}</button>`).join('')}
           </div>
         </div>` : ''}
+
         <div class="field">
-          <label for="giant-steps">${isSeq ? `Max sequential keys (max: ${MAX_GIANT_STEPS.toLocaleString('en-US')})` : `Giant steps M — d₂ checks (max: ${MAX_GIANT_STEPS.toLocaleString('en-US')})`}</label>
+          <label for="giant-steps">${isSeq ? `Max sequential keys (max: ${MAX_GIANT_STEPS.toLocaleString('en-US')})` : `Giant steps M — d₂ checks per window (max: ${MAX_GIANT_STEPS.toLocaleString('en-US')})`}</label>
           <input id="giant-steps" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.giantSteps)}" ${busy ? 'disabled' : ''}>
           <div class="preset-row">
-            ${GIANT_PRESETS.map((p) => `<button class="preset-pill ${curGiant === p ? 'active' : ''}" type="button" data-giant-preset="${p}" ${busy ? 'disabled' : ''}>${p >= 1024 ? `${p / 1024}K` : p}</button>`).join('')}
+            ${GIANT_PRESETS.map((p) => `<button class="preset-pill ${curGiant === p ? 'active' : ''}" type="button" data-giant-preset="${p}" ${busy ? 'disabled' : ''}>${formatPresetCount(p)}</button>`).join('')}
           </div>
         </div>
-        <div class="window-pill-box" id="window-summary">
-          <div><span>Keys covered</span><b id="ws-keys">${o ? esc(formatBigIntCompact(o.windowWidth)) : '—'}</b></div>
-          <div><span>Max EC ops</span><b id="ws-ops">${o ? o.totalOpsBudget.toLocaleString('en-US') : '—'}</b></div>
-          <div><span>Est. Book RAM</span><b id="ws-ram">${o ? esc(formatBytes(o.estimatedMemoryBytes)) : '—'}</b></div>
+
+        <div class="campaign-box">
+          <div class="campaign-head">
+            <strong>Parallelism &amp; auto-advance campaign</strong>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="cache-pill ${cache.hot ? 'hot' : ''}" id="book-cache-pill">${cache.hot ? `HOT · ${formatPresetCount(cache.bookSize)} × ${cache.count}W (${formatBytes(cache.totalBytes)})` : 'BOOK COLD'}</span>
+              ${cache.hot && !busy ? `<button class="link-btn" type="button" data-action="clear-book-cache">Clear</button>` : ''}
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field" style="margin-bottom:8px">
+              <label for="worker-count">CPU workers (detected: ${DETECTED_CORES})</label>
+              <select id="worker-count" ${busy ? 'disabled' : ''}>
+                ${workerOptions.map((w) => `<option value="${w}" ${curWorkers === w ? 'selected' : ''}>${w} worker${w > 1 ? 's' : ''}${w === DETECTED_CORES ? ' (all cores)' : ''}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field" style="margin-bottom:8px">
+              <label>Sweep direction</label>
+              <div class="dir-toggle">
+                <button class="dir-btn ${state.direction === 'forward' ? 'active' : ''}" type="button" data-dir="forward" ${busy ? 'disabled' : ''}>Forward →</button>
+                <button class="dir-btn ${state.direction === 'bidirectional' ? 'active' : ''}" type="button" data-dir="bidirectional" ${busy ? 'disabled' : ''}>Bidir ↔</button>
+              </div>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="auto-windows">Auto-advance windows (Book built once · 0 = continuous, max ${MAX_AUTO_WINDOWS})</label>
+            <input id="auto-windows" type="text" inputmode="numeric" spellcheck="false" value="${esc(state.autoWindows)}" ${busy ? 'disabled' : ''}>
+            <div class="preset-row">
+              ${AUTO_WINDOW_PRESETS.map((ap) => `<button class="preset-pill ${curAuto === ap.value ? 'active' : ''}" type="button" data-auto-preset="${ap.value}" ${busy ? 'disabled' : ''}>${esc(ap.label)}</button>`).join('')}
+            </div>
+          </div>
         </div>
+
+        <div class="window-pill-box" id="window-summary">
+          <div><span>Keys / window</span><b id="ws-keys">${o ? esc(formatBigIntCompact(o.windowWidth)) : '—'}</b></div>
+          <div><span>Ops / window</span><b id="ws-ops">${o ? o.totalOpsBudget.toLocaleString('en-US') : '—'}</b></div>
+          <div><span>Total Book RAM</span><b id="ws-ram">${o ? `${esc(formatBytes(o.totalWorkerMemoryBytes))} (${o.workers}W)` : '—'}</b></div>
+        </div>
+
+        ${rangePreview ? `<div class="range-box" id="mm-range-box">
+          <div class="range-box-head">
+            <span>Exact 256-bit window #1 bounds</span>
+            <span>cap ≤ ${formatBytes(MAX_TOTAL_BOOK_RAM_BYTES)}</span>
+          </div>
+          <div class="range-box-line"><span>FROM</span><code id="cfg-range-min">${esc(rangePreview.minHex)}</code></div>
+          <div class="range-box-line"><span>TO</span><code id="cfg-range-max">${esc(rangePreview.maxHex)}</code></div>
+          <div class="range-box-note" id="cfg-range-note">${esc(exactRangeNote(o))}</div>
+        </div>` : ''}
+
         <div class="field">
-          <label for="max-seconds">Optional time budget — seconds (max: ${MAX_TIME_BUDGET_SECONDS.toLocaleString('en-US')}s)</label>
+          <label for="max-seconds">Optional wall-clock time budget — seconds (max: ${MAX_TIME_BUDGET_SECONDS.toLocaleString('en-US')}s)</label>
           <input id="max-seconds" type="text" inputmode="numeric" spellcheck="false" placeholder="Off (window cap only)" value="${esc(state.maxSeconds)}" ${busy ? 'disabled' : ''}>
           <div class="preset-row">
             ${TIME_BUDGET_PRESETS.map(({ seconds, label }) => {
@@ -778,6 +914,7 @@ function scannerTabMarkup(validation) {
             }).join('')}
           </div>
         </div>
+
         ${state.strategy === 'pure_mitm' ? `<details class="advanced" id="advanced-stride" ${state.advancedOpen ? 'open' : ''}>
           <summary>Custom d₂ stride (default = Book size B for contiguous coverage)</summary>
           <div class="field" style="margin-bottom:0">
@@ -786,18 +923,20 @@ function scannerTabMarkup(validation) {
             <small>Use <code>S = B</code> for zero gaps. Setting <code>S &gt; B</code> samples sparse bands.</small>
           </div>
         </details>` : ''}
+
         ${state.formError || (!parsedOpts.ok ? parsedOpts.error : '') ? `<div class="notice error" role="alert" style="margin-bottom:12px"><span>!</span><span>${esc(state.formError || parsedOpts.error)}</span></div>` : ''}
         <div class="button-row">
-          <button class="button primary" id="start-scan" type="button" ${busy || !validation.valid || !parsedOpts.ok ? 'disabled' : ''}>${busy ? 'Running…' : 'Start MITM scan ↗'}</button>
+          <button class="button primary" id="start-scan" type="button" ${busy || !validation.valid || !parsedOpts.ok ? 'disabled' : ''}>${busy ? 'Running…' : o && (o.autoWindows !== 1 || batchCount > 1) ? 'Start campaign ↗' : 'Start MITM scan ↗'}</button>
           ${busy ? `<button class="button danger" id="stop-scan" type="button" ${state.run?.stopping ? 'disabled' : ''}>${state.run?.stopping ? 'Stopping…' : 'Stop'}</button>` : ''}
           <button class="button ghost" id="reset-scan" type="button" ${busy ? 'disabled' : ''}>Reset</button>
         </div>
       </div>
     </section>
+
     <section class="panel" id="mitm-scanner-workspace">
       <div class="panel-head">
-        <div><h3>Live Book &amp; Meet telemetry</h3><p>${state.run ? `${esc(state.run.strategyTitle)} · 2^${state.run.effectiveSpaceBits} target space` : 'Dual-phase baby-step book indexing and giant-step target subtraction.'}</p></div>
-        <span class="panel-tag">${isSeq ? 'SEQUENTIAL O(W)' : 'MITM O(√W)'}</span>
+        <div><h3>Live Book &amp; Meet telemetry</h3><p>${state.run ? `${esc(state.run.strategyTitle)} · 2^${state.run.effectiveSpaceBits} space · ${state.run.workers} worker(s)` : 'Dual-phase compact typed-array book indexing and multi-worker giant-step sweep.'}</p></div>
+        <span class="panel-tag">${isSeq ? 'SEQUENTIAL O(W)' : 'REAL MITM O(√W)'}</span>
       </div>
       <div class="panel-body">
         ${outcomeMarkup(state.run)}
@@ -854,16 +993,14 @@ function verifierTabMarkup() {
     </section>
     <section class="panel">
       <div class="panel-head">
-        <div><h3>Algebraic verification receipt</h3><p>Point subtraction proof + independent EIP-55 Keccak-256 reconstruction.</p></div>
-        <span class="panel-tag">${v.receipt ? esc(v.receipt.status.toUpperCase()) : 'READY'}</span>
+        <div><h3>Algebraic verification receipt</h3><p>Independent 256-bit <code>secp256k1</code> point multiplication + EIP-55 Keccak-256 check.</p></div>
+        <span class="panel-tag">3-STEP PROOF</span>
       </div>
       <div class="panel-body">
-        ${v.receipt ? matchReceiptMarkup(v.receipt, { context: 'verifier' }) : `<div class="empty">
-          <div>
-            <div class="empty-icon">✓</div>
-            <h3>Ready to verify a Meet-in-the-Middle match</h3>
-            <p>Click <strong>Load ephemeral synthetic match</strong> to test a fresh 256-bit secp256k1 <code>d = d₁ + d₂</code> pair end to end, or paste your own <code>(d₁, d₂)</code> coefficients on the left.</p>
-          </div>
+        ${v.receipt ? receiptMarkup(v.receipt, 'vf') : `<div class="empty">
+          <div class="empty-icon">✓</div>
+          <h3>No verification executed yet</h3>
+          <p>Paste <code>d₁</code>, <code>d₂</code>, and <code>P_target</code> on the left — or click <strong>Load ephemeral synthetic match</strong> — to verify the full 3-step recombination equation.</p>
         </div>`}
       </div>
     </section>
@@ -871,91 +1008,119 @@ function verifierTabMarkup() {
 }
 
 function complexityTabMarkup() {
-  return `<section class="panel" id="mitm-complexity" role="tabpanel" aria-labelledby="tab-complexity">
+  return `<section class="panel" role="tabpanel" aria-labelledby="tab-complexity">
     <div class="panel-head">
-      <div><h3>MITM vs. Pollard’s Rho vs. Hybrid keyspace reductions</h3><p>Why pure 256-bit MITM is RAM-bound and how semi-known bits change the math.</p></div>
-      <span class="panel-tag">EC COMPLEXITY</span>
+      <div><h3>Why 68.7B keys took ~12 seconds (and exact bounds)</h3><p>Baby-Step Giant-Step / MITM checks <code>B × M</code> keys using only <code>B + M</code> real elliptic-curve ops.</p></div>
+      <span class="panel-tag">O(√W) REAL MATH</span>
     </div>
     <div class="panel-body">
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Scenario</th><th>Unknown bits</th><th>Brute-force</th><th>Pollard’s Rho</th><th>MITM (Book + Meet)</th><th>MITM RAM</th><th>Honest feasibility</th></tr></thead>
+          <thead>
+            <tr>
+              <th>Key-space scenario</th>
+              <th>Unknown bits</th>
+              <th>Brute force</th>
+              <th>Pollard&rsquo;s Rho</th>
+              <th>MITM (Book + Meet)</th>
+              <th>MITM RAM</th>
+              <th>Feasibility</th>
+            </tr>
+          </thead>
           <tbody>
             ${COMPLEXITY_MATRIX.map((row) => `<tr>
               <td><strong>${esc(row.scenario)}</strong></td>
-              <td class="mono">${row.effectiveBits}-bit</td>
-              <td class="mono">${esc(row.bruteForce)}</td>
-              <td class="mono">${esc(row.rhoOps)}</td>
-              <td class="mono">${esc(row.mitmOps)}</td>
-              <td class="mono">${esc(row.mitmRam)}</td>
+              <td><code>${row.effectiveBits}b</code></td>
+              <td><code>${esc(row.bruteForce)}</code></td>
+              <td><code>${esc(row.rhoOps)}</code></td>
+              <td><code>${esc(row.mitmOps)}</code></td>
+              <td><code>${esc(row.mitmRam)}</code></td>
               <td>${esc(row.feasibility)}</td>
             </tr>`).join('')}
           </tbody>
         </table>
       </div>
       <div class="insight-grid">
-        <article class="insight-card">
-          <h4>1. Why naive <code>d = d₁ + d₂</code> must use a stride</h4>
-          <p>If both <code>d₁</code> and <code>d₂</code> run <code>0..B−1</code> with stride 1, their sum only covers <code>[0, 2B−2]</code> with <code>B²</code> redundant duplicates. Using <code>d = base + d₁ + j · B</code> (Baby-Step Giant-Step) covers the full <code>B × M</code> interval with zero collisions in <code>B + M</code> group ops.</p>
-        </article>
-        <article class="insight-card">
-          <h4>2. Exact math behind known hex suffixes</h4>
-          <p>Knowing a key ends in an <code>s</code>-bit hex suffix means <code>d = high · 2ˢ + suffix</code>. We compute <code>P_red = (2ˢ)⁻¹ · (P_target − suffix · G) (mod N)</code>. Since secp256k1 order <code>N</code> is prime and odd, <code>2ˢ</code> always has an exact modular inverse, shrinking the search strictly by factor <code>2ˢ</code>.</p>
-        </article>
-        <article class="insight-card">
-          <h4>3. Memory wall: MITM vs. Pollard’s Rho</h4>
-          <p>MITM has deterministic coverage and a smaller constant factor than Rho on bounded intervals, at the cost of storing <code>B</code> affine points. That makes MITM ideal for bounded windows (e.g. up to 32–40 bits locally), while Rho / Kangaroo (distinguished points) use near-constant memory on larger ranges.</p>
-        </article>
-        <article class="insight-card">
-          <h4>4. Why Index Calculus doesn’t break secp256k1</h4>
-          <p>Classic Index Calculus achieves sub-exponential time on finite-field DLP because integers factor into small primes (a factor base). On prime-order Koblitz curve <code>secp256k1</code>, no efficient small-factor-base decomposition of curve points is known; best generic classical attacks remain <code>O(√N) ≈ 2¹²⁸</code>.</p>
-        </article>
+        <div class="insight-card">
+          <h4>Why <code>2³⁶ = 68.7B</code> keys really finishes in ~12 s</h4>
+          <p><code>262,144 × 262,144 = 68,719,476,736</code>. Because every giant step checks <code>P_red − j·B·G</code> against ALL <code>262,144</code> stored baby steps in O(1), only <code>262,144 + 262,144 = 524,288</code> real <code>secp256k1</code> point operations execute. At ~<code>42.7 K ops/s</code>, <code>524,288 ÷ 42,700 = 12.28 s</code>.</p>
+        </div>
+        <div class="insight-card">
+          <h4>Why fixed upper prefix matters</h4>
+          <p>Because <code>secp256k1</code> order <code>N</code> is prime, there is no free modular projection onto <code>d mod 2⁶⁴</code> alone. Scanning <code>hybrid_low_bits</code> with <code>upperPrefix = 0x0</code> genuinely proves no key in <code>[0x0…0000, 0x0…0fffffffff]</code> — it does <em>not</em> test arbitrary nonzero upper 192-bit prefixes.</p>
+        </div>
+        <div class="insight-card">
+          <h4>Compact typed-array Book (4× lower RAM)</h4>
+          <p>Each Book slot packs an 8-byte <code>BigUint64Array</code> affine fingerprint (<code>63</code> low bits of <code>x</code> + <code>1</code> parity bit of <code>y</code>) plus a 4-byte <code>Uint32Array</code> <code>d₁</code> index (<code>12 B/slot</code>, ~<code>24 B/entry</code> at 50% load). Duplicate fingerprints are retained losslessly and every hit undergoes full 256-bit <code>d·G = P_target</code> verification.</p>
+        </div>
+        <div class="insight-card">
+          <h4>Cached Book + Multi-Worker Meet</h4>
+          <p>Phase 1 runs once inside Worker 0; the typed arrays are distributed to peer workers and kept hot across auto-advance windows and batch prefix/suffix lists. Window #2, #3, #4… start straight in Phase 2 with <strong>0 ms</strong> rebuild overhead.</p>
+        </div>
       </div>
     </div>
   </section>`;
 }
 
 function resultsTabMarkup() {
-  return `<section class="panel" id="mitm-scanner-results" role="tabpanel" aria-labelledby="tab-results">
+  return `<section class="panel" role="tabpanel" aria-labelledby="tab-results">
     <div class="panel-head">
-      <div><h3>Session MITM results</h3><p>Stored strictly in browser tab memory — cleared on reload, never uploaded.</p></div>
+      <div><h3>Session scan history</h3><p>Browser-local real scan campaigns recorded during this tab session.</p></div>
       <div class="button-row">
-        <button class="button small" type="button" data-action="export-history" ${state.history.length ? '' : 'disabled'}>Export all JSON</button>
-        <button class="button small ghost" type="button" data-action="clear-history" ${state.history.length ? '' : 'disabled'}>Clear</button>
+        ${state.history.length ? `<button class="button ghost" type="button" data-action="export-history">Export all JSON</button>
+        <button class="button ghost" type="button" data-action="clear-history">Clear history</button>` : ''}
       </div>
     </div>
     <div class="panel-body">
       ${state.history.length ? `<div class="table-wrap">
         <table>
-          <thead><tr><th>#</th><th>Strategy</th><th>Target</th><th>Outcome</th><th>Stop code</th><th>Book / Giant</th><th>Keys covered</th><th>Ops saved</th><th>Elapsed</th><th>Verified scalar d</th></tr></thead>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Status</th>
+              <th>Strategy</th>
+              <th>Windows</th>
+              <th>Keys proven</th>
+              <th>EC ops</th>
+              <th>Elapsed</th>
+              <th>Rate</th>
+              <th>Workers</th>
+              <th>Outcome / Resume offset</th>
+            </tr>
+          </thead>
           <tbody>
-            ${state.history.map((item, idx) => `<tr>
-              <td>${state.history.length - idx}</td>
-              <td><code>${esc(item.strategy)}</code></td>
-              <td><code title="${esc(item.targetLabel)}">${esc(formatCompactHex(item.targetLabel, 12, 8))}</code></td>
-              <td><span class="pill ${esc(item.status)}">${esc(item.status === 'time_limit' ? 'TIME STOP' : item.status === 'exhausted' ? 'HARD STOP' : item.status.toUpperCase())}</span></td>
-              <td><code>${esc(item.stopReason || '—')}</code></td>
-              <td class="mono">${item.bookBuilt.toLocaleString('en-US')} / ${item.giantChecked.toLocaleString('en-US')}</td>
-              <td class="mono">${esc(item.postProcessing?.keysCoveredDisplay || '—')}</td>
-              <td class="mono">${(item.opsSaved || 0).toLocaleString('en-US')}</td>
-              <td class="mono">${formatDuration(item.elapsedMs)}</td>
-              <td>${item.status === 'match' ? `<code>${esc(formatCompactHex(item.scalarHex, 12, 8))}</code>` : '—'}</td>
+            ${state.history.map((h) => `<tr>
+              <td><code>#${h.id}</code></td>
+              <td><span class="pill ${esc(h.status)}">${esc(h.postProcessing.stopCode)}</span></td>
+              <td><code>${esc(h.strategy)}</code></td>
+              <td><code>${h.windowsCompleted}</code></td>
+              <td><code>${esc(h.postProcessing.keysCoveredDisplay)}</code></td>
+              <td><code>${h.postProcessing.totalOpsExecuted.toLocaleString('en-US')}</code></td>
+              <td><code>${esc(formatDuration(h.elapsedMs))}</code></td>
+              <td><code>${esc(formatRate(h.ratePerSec))}</code></td>
+              <td><code>${h.workers}W</code></td>
+              <td>${h.status === 'match'
+                ? `<code>${esc(formatCompactHex(h.scalarHex, 14, 10))}</code>`
+                : `<code>next: ${esc(formatBigIntCompact(BigInt(h.postProcessing.checkpoint.nextResumeOffset)))}</code>`}</td>
             </tr>`).join('')}
           </tbody>
         </table>
-      </div>` : `<div class="empty"><div><div class="empty-icon">✓</div><h3>No completed MITM runs yet</h3><p>Finished, stopped, or matched MITM &amp; Hybrid runs from this session will be listed here.</p></div></div>`}
+      </div>` : `<div class="empty">
+        <div class="empty-icon">Σ</div>
+        <h3>No completed MITM scans yet</h3>
+        <p>Run a scan or multi-window campaign in the <strong>MITM &amp; Hybrid</strong> tab to log post-processing receipts and resume offsets here.</p>
+      </div>`}
     </div>
   </section>`;
 }
 
 function render() {
-  if (!app) return;
-  const validation = currentValidation();
   const run = state.run;
   const meta = statusMeta(run);
-  const coveredStr = run ? formatBigIntCompact(keysCoveredForRun(run)) : '0';
   const budget = budgetSnapshot(run);
-  const stratLabel = MITM_STRATEGIES.find((s) => s.id === (run?.strategy || state.strategy))?.shortLabel || 'Hybrid';
+  const validation = currentValidation();
+  const stratObj = MITM_STRATEGIES.find((s) => s.id === (run?.strategy ?? state.strategy)) || MITM_STRATEGIES[0];
+  const coveredStr = formatBigIntCompact(cumulativeKeysForRun(run));
 
   app.innerHTML = `<header class="topbar">
     <a class="brand" href="/"><span class="brand-mark">M</span><span>SEEDLAB<small>MITM SCANNER</small></span></a>
@@ -967,26 +1132,27 @@ function render() {
       <a href="/auditor.html">Security auditor</a>
       <a href="/quantum.html">Quantum lab</a>
     </nav>
-    <span class="status"><i class="dot"></i>BROWSER WEB WORKER</span>
+    <span class="status"><i class="dot"></i>REAL SECP256K1 · ${DETECTED_CORES} CORES</span>
   </header>
   <main class="content">
     <div class="hero">
       <div>
-        <span class="eyebrow">MEET-IN-THE-MIDDLE &amp; HYBRID ECDLP · SECP256K1</span>
+        <span class="eyebrow">MEET-IN-THE-MIDDLE &amp; HYBRID ECDLP · SECP256K1 · V2</span>
         <h1>MITM scanner</h1>
-        <p>Separate browser-local workspace for strided <strong>Meet-in-the-Middle</strong> (<code>R₁ = d₁·G</code> book vs. <code>P_target − d₂·G</code>) and <strong>Hybrid semi-known key</strong> attacks — target the last <code>64</code> bits first, reduce by a known hex suffix (<code>0xAAAA…</code>), or scan sequential ranges with hard caps and automatic post-processing.</p>
+        <p>Multi-worker browser-local <strong>Meet-in-the-Middle</strong> (<code>R₁ = d₁·G</code> compact typed-array Book vs. <code>P_target − d₂·G</code>) and <strong>Hybrid semi-known key</strong> campaigns — last <code>k</code> bits, known hex suffix, prefix+suffix middle wildcard, batch candidate lists, bidirectional sweeps, cached-Book auto-advance, and resumable JSON checkpoints.</p>
       </div>
-      <span class="chip">O(√W) BOOK + MEET · SEPARATE PAGE</span>
+      <span class="chip">O(√W) CACHED BOOK · MULTI-WORKER</span>
     </div>
+    ${integrityProofMarkup()}
     <div class="notice">
       <span>!</span>
-      <span><strong>Educational bounded workspace — not real wallet recovery.</strong> Full 256-bit MITM needs <code>2¹²⁸</code> table entries (&gt;10²⁹ TB RAM), and fixing a 64-bit suffix still leaves <code>2¹⁹²</code> keys (<code>2⁹⁶</code> MITM ops). MITM shines when a key is <em>genuinely bounded</em> inside a small unknown window (e.g. ≤ 32–36 bits in a browser). Runs strictly inside an isolated Web Worker with hard stop limits, zero balance checks, and zero hardcoded targets.</span>
+      <span><strong>Educational bounded workspace — honest real cryptography.</strong> Full 256-bit MITM needs <code>2¹²⁸</code> table entries (&gt;10²⁹ TB RAM), and locking a 64-bit suffix still leaves <code>2¹⁹²</code> keys. In <code>hybrid_low_bits</code>, the upper <code>256 − k</code> bits stay fixed to <code>upperPrefix</code> (default <code>0x0</code>). MITM shines when a key is genuinely bounded inside a small window (e.g. <code>2²⁴–2⁴⁴</code> keys). Zero balance checks, zero simulation, zero hardcoded targets.</span>
     </div>
     <div class="metrics">
-      <div class="metric"><label>STATE</label><strong class="${meta.cls}" id="m-state">${esc(meta.code)}</strong><small id="m-state-sub">${esc(stratLabel)} · 2^${budget.effectiveSpaceBits} space</small></div>
-      <div class="metric"><label>ELAPSED TIME</label><strong class="cyan" id="m-elapsed">${formatDuration(currentElapsedMs())}</strong><small id="m-elapsed-sub">${run?.status === 'running' ? 'Live worker clock' : run ? 'Last run total' : 'Starts on scan'}</small></div>
-      <div class="metric"><label>KEYS COVERED</label><strong class="violet" id="m-keys">${esc(coveredStr)}</strong><small id="m-keys-sub">of ${esc(formatBigIntCompact(budget.windowWidth))} window</small></div>
-      <div class="metric"><label>THROUGHPUT</label><strong class="lime" id="m-rate">${formatRate(run?.ratePerSec)}</strong><small id="m-rate-sub">${run?.bookSize ? `~${formatBytes(estimateBookMemoryBytes(run.bookBuilt))} Book RAM` : `~${formatBytes(budget.estimatedMemoryBytes)} est. RAM`}</small></div>
+      <div class="metric"><label>STATE</label><strong class="${meta.cls}" id="m-state">${esc(meta.code)}</strong><small id="m-state-sub">${esc(stratObj.shortLabel)} · 2^${budget.effectiveSpaceBits} space</small></div>
+      <div class="metric"><label>ELAPSED TIME</label><strong class="cyan" id="m-elapsed">${formatDuration(currentElapsedMs())}</strong><small id="m-elapsed-sub">${run?.status === 'running' ? `Live clock · ${run.workers}W pool` : run ? 'Last campaign total' : 'Starts on scan'}</small></div>
+      <div class="metric"><label>KEYS PROVEN</label><strong class="violet" id="m-keys">${esc(coveredStr)}</strong><small id="m-keys-sub">${run?.windowsCompleted ? `${run.windowsCompleted} full window(s) done` : `of ${esc(formatBigIntCompact(budget.windowWidth))} / win`}</small></div>
+      <div class="metric"><label>THROUGHPUT</label><strong class="lime" id="m-rate">${formatRate(run?.ratePerSec)}</strong><small id="m-rate-sub">~${formatBytes(run ? estimateCompactBookBytes(run.bookBuilt) * (run.workers || 1) : budget.totalWorkerMemoryBytes)} Book RAM</small></div>
     </div>
     ${statusBarMarkup()}
     <div class="tabs" role="tablist" aria-label="MITM scanner views">
@@ -994,7 +1160,7 @@ function render() {
     </div>
     ${state.tab === 'scanner' ? scannerTabMarkup(validation) : state.tab === 'verifier' ? verifierTabMarkup() : state.tab === 'complexity' ? complexityTabMarkup() : resultsTabMarkup()}
     <footer class="footer">
-      <span>SEEDLAB MITM SCANNER · BOOK &amp; MEET / HYBRID ATTACK LAB</span>
+      <span>SEEDLAB MITM SCANNER V2 · REAL @NOBLE/CURVES SECP256K1</span>
       <span>100% browser-local · Independent from Native &amp; Scalar scanners</span>
     </footer>
   </main>`;
@@ -1027,19 +1193,29 @@ function updateIdleBudgetDom() {
   const o = parsed.ok ? parsed.options : null;
   setText('ws-keys', o ? formatBigIntCompact(o.windowWidth) : '—');
   setText('ws-ops', o ? o.totalOpsBudget.toLocaleString('en-US') : '—');
-  setText('ws-ram', o ? formatBytes(o.estimatedMemoryBytes) : '—');
+  setText('ws-ram', o ? `${formatBytes(o.totalWorkerMemoryBytes)} (${o.workers}W)` : '—');
+  if (o) {
+    const r = computeScalarRangeHex(o);
+    setText('cfg-range-min', r.minHex);
+    setText('cfg-range-max', r.maxHex);
+    setText('cfg-range-note', exactRangeNote(o));
+    if (!state.run) {
+      setText('live-range-min', r.minHex);
+      setText('live-range-max', r.maxHex);
+    }
+  }
   const startBtn = document.querySelector('#start-scan');
   if (startBtn) startBtn.disabled = isRunning() || !currentValidation().valid || !parsed.ok;
 
   if (state.run || !o) return;
   const budget = budgetSnapshot(null);
   const timeNote = o.maxSeconds ? ` · Time cap: ${formatDuration(o.maxSeconds * 1000)}` : '';
-  setText('m-keys-sub', `of ${formatBigIntCompact(o.windowWidth)} window`);
-  setText('m-rate-sub', `~${formatBytes(o.estimatedMemoryBytes)} est. RAM`);
+  setText('m-keys-sub', `of ${formatBigIntCompact(o.windowWidth)} / win`);
+  setText('m-rate-sub', `~${formatBytes(o.totalWorkerMemoryBytes)} Book RAM`);
   setText('sb-eta', hardEtaLabel(null, budget));
   setText('sb-full-eta', fullSpaceEtaLabel(null, budget));
-  setText('sb-ops', `EC ops: 0 / ${o.totalOpsBudget.toLocaleString('en-US')} · Effective keys covered: 0 / ${formatBigIntCompact(o.windowWidth)}${timeNote}`);
-  setText('sb-rate', `Rate: — · Book RAM: ~${formatBytes(o.estimatedMemoryBytes)}`);
+  setText('sb-ops', `Window ops: 0 / ${o.totalOpsBudget.toLocaleString('en-US')} · Total EC ops: 0 · Keys proven: 0${timeNote}`);
+  setText('sb-rate', `Rate: — · Workers: ${o.workers} · Book RAM: ~${formatBytes(o.totalWorkerMemoryBytes)}`);
   setText('sm-saved', `${o.totalOpsBudget.toLocaleString('en-US')} (100.0%)`);
   setText('bm-hard-eta', hardEtaLabel(null, budget));
   setText('bm-full-eta', fullSpaceEtaLabel(null, budget));
@@ -1055,100 +1231,146 @@ function updateLiveScanDom() {
   const run = state.run;
   if (!run) return;
   const elapsed = currentElapsedMs();
-  const elapsedStr = formatDuration(elapsed);
-  const opsDone = (run.bookBuilt || 0) + (run.giantChecked || 0);
-  const effectiveRate = run.status === 'running' && elapsed > 0 && opsDone > 0
-    ? (opsDone * 1000) / elapsed
-    : run.ratePerSec;
-  const budget = budgetSnapshot(run, effectiveRate, elapsed);
   const meta = statusMeta(run);
   const { bookPct, meetPct, totalPct } = progressWidths(run);
-  const covered = formatBigIntCompact(keysCoveredForRun(run));
-  const saved = Math.max(0, run.totalOpsBudget - opsDone);
-  const savedPct = run.totalOpsBudget > 0 ? (saved / run.totalOpsBudget) * 100 : 0;
-  const timeNote = run.maxSeconds ? ` · Time cap: ${formatDuration(run.maxSeconds * 1000)}` : '';
-  const hardEta = hardEtaLabel(run, budget);
-  const fullEta = fullSpaceEtaLabel(run, budget);
+  const budget = budgetSnapshot(run, run.ratePerSec, elapsed);
+  const winOpsDone = (run.bookBuilt || 0) + (run.giantChecked || 0);
+  const opsSaved = Math.max(0, run.totalOpsBudget - winOpsDone);
+  const savedPct = run.totalOpsBudget > 0 ? (opsSaved / run.totalOpsBudget) * 100 : 0;
+  const covered = cumulativeKeysForRun(run);
+  const timeNote = budget.timeRemainingMs !== null && run.status === 'running'
+    ? ` · Time left: ${formatDuration(budget.timeRemainingMs)}`
+    : run.maxSeconds ? ` · Time cap: ${formatDuration(run.maxSeconds * 1000)}` : '';
+  const totalRam = formatBytes(estimateCompactBookBytes(run.bookBuilt) * (run.workers || 1));
+  const perRam = formatBytes(estimateCompactBookBytes(run.bookBuilt));
 
+  setText('m-state', meta.code);
   const mState = document.querySelector('#m-state');
-  if (mState) { mState.className = meta.cls; mState.textContent = meta.code; }
-  setText('m-elapsed', elapsedStr);
-  setText('m-keys', covered);
-  setText('m-keys-sub', `of ${formatBigIntCompact(run.windowWidth)} window`);
-  setText('m-rate', formatRate(effectiveRate));
-  setText('m-rate-sub', `~${formatBytes(estimateBookMemoryBytes(run.bookBuilt))} Book RAM`);
+  if (mState) mState.className = meta.cls;
+  setText('m-elapsed', formatDuration(elapsed));
+  setText('m-keys', formatBigIntCompact(covered));
+  setText('m-keys-sub', run.windowsCompleted > 0 ? `${run.windowsCompleted} full window(s) done` : `of ${formatBigIntCompact(BigInt(run.windowWidth))} / win`);
+  setText('m-rate', formatRate(run.ratePerSec));
+  setText('m-rate-sub', `~${totalRam} Book RAM`);
 
   setText('sb-label', meta.label);
-  setText('sb-elapsed', elapsedStr);
-  setText('sb-pct', `${totalPct.toFixed(2)}%`);
-  setText('sb-eta', hardEta);
-  setText('sb-full-eta', fullEta);
-  setText('sb-ops', `EC ops: ${opsDone.toLocaleString('en-US')} / ${run.totalOpsBudget.toLocaleString('en-US')} · Effective keys covered: ${covered} / ${formatBigIntCompact(run.windowWidth)}${timeNote}`);
-  setText('sb-rate', `Rate: ${formatRate(effectiveRate)} · Book RAM: ~${formatBytes(estimateBookMemoryBytes(run.bookBuilt))}`);
+  setText('sb-elapsed', formatDuration(elapsed));
+  setText('sb-eta', hardEtaLabel(run, budget));
+  setText('sb-full-eta', fullSpaceEtaLabel(run, budget));
+  setText('sb-pct', `${totalPct.toFixed(1)}%`);
   setWidth('sb-fill-book', bookPct);
   setWidth('sb-fill-meet', meetPct);
   const track = document.querySelector('#sb-track');
-  if (track) track.setAttribute('aria-valuenow', totalPct.toFixed(2));
+  if (track) track.setAttribute('aria-valuenow', totalPct.toFixed(1));
+  setText('sb-ops', `Window ops: ${winOpsDone.toLocaleString('en-US')} / ${run.totalOpsBudget.toLocaleString('en-US')} · Total EC ops: ${run.totalOpsExecuted.toLocaleString('en-US')} · Keys proven: ${formatBigIntCompact(covered)}${timeNote}`);
+  setText('sb-rate', `Rate: ${formatRate(run.ratePerSec)} · Workers: ${run.workers} · Book RAM: ~${totalRam}`);
 
-  setText('sm-ops', opsDone.toLocaleString('en-US'));
-  setText('sm-saved', `${saved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)`);
+  setText('sm-saved', `${opsSaved.toLocaleString('en-US')} (${savedPct.toFixed(1)}%)`);
+  setText('bm-hard-eta', hardEtaLabel(run, budget));
+  setText('bm-full-eta', fullSpaceEtaLabel(run, budget));
   if (run.status === 'running') {
-    setText('sm-badge', run.phase === 'book' ? 'BOOK SETUP' : 'WATCHING');
-    setText('sm-summary', run.phase === 'book'
-      ? `Phase 1: indexing ${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')} baby-step points R₁ = d₁·G into the local Map…`
-      : `Phase 2: checked ${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')} giant steps (${covered} effective keys). Will halt instantly on match.`);
+    setText('sm-badge', run.phase === 'book' ? 'BUILDING BOOK' : run.phase === 'broadcast' ? 'SYNCING' : `WATCHING ×${run.workers}`);
+    setText('sm-detail', run.phase === 'book'
+      ? `Phase 1: indexing compact 64-bit fingerprints of d₁·G (${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')})…`
+      : `Phase 2: checking ${run.workers} parallel slices for R₁ == P_reduced − d₂·G (lossless 256-bit verify on hit).`);
   }
-  setText('bm-hard-eta', hardEta);
-  setText('bm-full-eta', fullEta);
 
-  if (run.strategy !== 'hybrid_seq_addr') {
-    const bPct = run.bookSize > 0 ? (run.bookBuilt / run.bookSize) * 100 : 100;
-    setText('ph-book-badge', `${Math.min(100, bPct).toFixed(1)}%`);
-    setWidth('ph-book-fill', bPct);
-    setText('ph-book-count', `${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')}`);
-    setText('ph-book-ram', formatBytes(estimateBookMemoryBytes(run.bookBuilt)));
-    setText('ph-book-d1', run.lastD1 || '0');
-    setText('ph-book-key', formatCompactHex(run.lastBookHex || '—', 12, 8));
+  if (run.rangeHex) {
+    setText('live-range-min', run.rangeHex.minHex);
+    setText('live-range-max', run.rangeHex.maxHex);
+    setText('live-range-meta', `Win #${run.currentWindowIndex + 1} · ${run.direction} · ${run.activeCandidateLabel || 'primary'}`);
   }
-  const gPct = run.giantSteps > 0 ? (run.giantChecked / run.giantSteps) * 100 : 0;
-  setText('ph-meet-badge', `${Math.min(100, gPct).toFixed(1)}%`);
-  setWidth('ph-meet-fill', gPct);
-  setText('ph-meet-count', `${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')}`);
-  setText('ph-meet-keys', covered);
-  setText('ph-meet-d2', formatBigIntCompact(run.lastD2 || '0'));
-  setText('ph-meet-key', formatCompactHex(run.lastMeetHex || run.lastPointHex || '—', 12, 8));
+
+  const isSeq = run.strategy === 'hybrid_seq_addr';
+  const bPct = run.bookSize > 0 ? Math.min(100, (run.bookBuilt / run.bookSize) * 100) : 0;
+  const gPct = run.giantSteps > 0 ? Math.min(100, (run.giantChecked / run.giantSteps) * 100) : 0;
+  setText('pc-book-stat', isSeq ? 'Skipped (O(1) RAM)' : `${run.bookBuilt.toLocaleString('en-US')} / ${run.bookSize.toLocaleString('en-US')}${run.bookReused ? ' · HOT' : ''}`);
+  setWidth('pc-book-fill', isSeq ? 0 : bPct);
+  if (run.lastBookHex) setText('pc-book-pt', formatCompactHex(run.lastBookHex, 14, 10));
+  setText('pc-book-ram', isSeq ? '0 B' : `${perRam}/W · ${totalRam} total`);
+  if (!isSeq) setText('pc-book-time', run.bookReused ? '0.00 s (cached reuse!)' : run.bookElapsedMs ? formatDuration(run.bookElapsedMs) : '—');
+
+  setText('pc-meet-stat', `${run.giantChecked.toLocaleString('en-US')} / ${run.giantSteps.toLocaleString('en-US')}`);
+  setWidth('pc-meet-fill', gPct);
+  if (run.lastMeetHex) setText('pc-meet-pt', formatCompactHex(run.lastMeetHex, 14, 10));
+  setText('pc-meet-d2', run.lastD2 ?? '0');
+  setText('pc-meet-wins', `${run.windowsCompleted} (${formatBigIntCompact(covered)} keys)`);
+  const pcBook = document.querySelector('#pc-book');
+  const pcMeet = document.querySelector('#pc-meet');
+  if (pcBook) pcBook.classList.toggle('active-book', run.status === 'running' && (run.phase === 'book' || run.phase === 'broadcast'));
+  if (pcMeet) pcMeet.classList.toggle('active-meet', run.status === 'running' && run.phase === 'meet');
 }
 
-function recordHistory(run) {
-  const report = run.postProcessing || buildMitmPostProcessingReport(run);
-  run.postProcessing = report;
-  const entry = {
+function finalizeRun(status, extra = {}) {
+  const run = state.run;
+  if (!run || run.status !== 'running') return;
+  stopElapsedClock();
+  activeCampaign = null;
+  run.status = status;
+  run.stopping = false;
+  run.elapsedMs = Math.max(performance.now() - run.startedPerf, 0.01);
+  Object.assign(run, extra);
+  const completedKeys = BigInt(run.completedWindowsKeys || '0');
+  if (status === 'exhausted') {
+    run.totalKeysCovered = completedKeys.toString();
+  } else {
+    const partial = run.strategy === 'hybrid_seq_addr'
+      ? BigInt(run.giantChecked || 0)
+      : BigInt(run.bookBuilt || 0) * BigInt(run.giantChecked || 0);
+    run.totalKeysCovered = (completedKeys + partial).toString();
+  }
+  run.ratePerSec = run.totalOpsExecuted > 0 ? (run.totalOpsExecuted * 1000) / run.elapsedMs : 0;
+  run.postProcessing = buildMitmPostProcessingReport(run);
+  state.history.unshift({
     id: run.id,
-    finishedAt: new Date().toISOString(),
-    strategy: run.strategy,
-    targetLabel: run.targetLabel,
     status: run.status,
-    stopReason: run.stopReason || report.stopCode,
-    bookBuilt: run.bookBuilt,
-    bookSize: run.bookSize,
-    giantChecked: run.giantChecked,
-    giantSteps: run.giantSteps,
-    opsSaved: report.opsSaved,
-    elapsedMs: Number(run.elapsedMs.toFixed(2)),
-    ratePerSec: Number((run.ratePerSec || 0).toFixed(2)),
-    d1: run.d1 || null,
-    d2: run.d2 || null,
-    scalarDecimal: run.scalarDecimal || null,
+    strategy: run.strategy,
+    workers: run.workers,
+    windowsCompleted: run.windowsCompleted,
+    elapsedMs: run.elapsedMs,
+    ratePerSec: run.ratePerSec,
     scalarHex: run.scalarHex || null,
-    verified: Boolean(run.verified),
-    postProcessing: report,
-  };
-  state.history = [entry, ...state.history].slice(0, 50);
+    postProcessing: run.postProcessing,
+  });
+  if (state.history.length > 50) state.history.pop();
+  render();
+  if (status === 'match') {
+    toast('Real secp256k1 match verified! Workers halted immediately.');
+  } else if (status === 'time_limit') {
+    toast(`Time budget (${run.maxSeconds}s) reached — checkpoint & cached Book ready.`);
+  } else if (status === 'error') {
+    toast(run.message || 'Worker reported an error.', true);
+  }
 }
 
-function startScan() {
+function stopAllPoolWorkers() {
+  for (const entry of workerPool) {
+    entry.worker.postMessage({ type: 'stop' });
+  }
+}
+
+function buildCandidatesList(options) {
+  if (options.strategy === 'hybrid_suffix') {
+    return options.batchCandidates.map((sfx) => ({
+      kind: 'suffix',
+      suffixHex: sfx.hex,
+      label: `suffix ${sfx.hex}`,
+      maxSpace: 1n << BigInt(sfx.reducedKeyBits),
+    }));
+  }
+  if (options.strategy === 'hybrid_low_bits' || options.strategy === 'hybrid_middle' || options.strategy === 'hybrid_seq_addr') {
+    return options.batchCandidates.map((pref) => ({
+      kind: 'prefix',
+      upperPrefix: pref.hex,
+      label: `prefix ${pref.hex}`,
+      maxSpace: options.maxOffsetSpace,
+    }));
+  }
+  return [{ kind: 'anchor', label: `base 0x${options.startOffset.toString(16)}`, maxSpace: options.maxOffsetSpace }];
+}
+
+function startCampaign() {
   if (isRunning()) return;
-  state.formError = '';
   const validation = currentValidation();
   if (!validation.valid) {
     state.formError = validation.message;
@@ -1161,430 +1383,853 @@ function startScan() {
     render();
     return;
   }
-  const o = parsed.options;
-  const strat = MITM_STRATEGIES.find((s) => s.id === o.strategy) || MITM_STRATEGIES[0];
+  state.formError = '';
+  const options = parsed.options;
+  const stratObj = MITM_STRATEGIES.find((s) => s.id === options.strategy) || MITM_STRATEGIES[0];
+  const publicKeyHex = validation.checked?.publicKey.uncompressedHex || '';
+  const expectedAddress = validation.checked?.effectiveAddress || validation.effectiveAddress || '';
+  const targetLabel = expectedAddress || formatCompactHex(publicKeyHex, 14, 10);
+  const candidates = buildCandidatesList(options);
 
-  terminateWorker();
   runCounter += 1;
   const runId = runCounter;
   const startedPerf = performance.now();
+  const maxDurationMs = options.maxSeconds ? options.maxSeconds * 1000 : null;
+  const pool = ensureWorkerPool(options.workers);
 
-  const targetPubKey = validation.checked?.publicKey.uncompressedHex || '';
-  const targetAddress = validation.checked?.effectiveAddress || validation.effectiveAddress || '';
-
-  const run = {
+  const initialRange = computeScalarRangeHex(options, options.startOffset);
+  state.run = {
     id: runId,
     status: 'running',
     stopping: false,
-    strategy: o.strategy,
-    strategyTitle: strat.shortLabel,
-    phase: o.strategy === 'hybrid_seq_addr' ? 'meet' : 'book',
-    targetLabel: targetAddress || targetPubKey,
-    targetAddress,
-    targetPubKey,
-    bookSize: o.bookSize,
-    bookBuilt: 0,
-    giantSteps: o.giantSteps,
-    giantChecked: 0,
-    totalOpsBudget: o.totalOpsBudget,
-    opsSaved: o.totalOpsBudget,
-    windowWidth: o.windowWidth.toString(),
-    effectiveSpaceBits: o.effectiveSpaceBits,
-    stride: o.stride.toString(),
-    startOffset: o.startOffset.toString(),
-    upperPrefix: o.upperPrefix.toString(),
-    suffixHex: o.suffix ? o.suffix.hex : '',
-    maxSeconds: o.maxSeconds,
-    elapsedMs: 0,
-    bookElapsedMs: 0,
-    ratePerSec: 0,
     startedPerf,
-    lastD1: '0',
+    elapsedMs: 0,
+    strategy: options.strategy,
+    strategyTitle: stratObj.title,
+    targetLabel,
+    targetAddress: expectedAddress,
+    targetPubKey: publicKeyHex,
+    workers: options.workers,
+    autoWindows: options.autoWindows,
+    direction: options.direction,
+    totalCandidates: candidates.length,
+    currentCandidateIndex: 0,
+    candidatesTested: 1,
+    activeCandidateLabel: candidates[0].label,
+    currentWindowIndex: 0,
+    windowsCompleted: 0,
+    phase: options.strategy === 'hybrid_seq_addr' ? 'meet' : 'book',
+    bookBuilt: 0,
+    bookSize: options.bookSize,
+    bookReused: false,
+    bookElapsedMs: 0,
+    giantChecked: 0,
+    giantSteps: options.giantSteps,
+    totalOpsBudget: options.totalOpsBudget,
+    completedOps: 0,
+    totalOpsExecuted: 0,
+    completedWindowsKeys: '0',
+    totalKeysCovered: '0',
+    windowWidth: options.windowWidth.toString(),
+    effectiveSpaceBits: options.effectiveSpaceBits,
+    maxSeconds: options.maxSeconds,
+    startOffset: options.startOffset.toString(),
+    currentOffset: options.startOffset.toString(),
+    nextResumeOffset: options.startOffset.toString(),
+    upperPrefix: options.upperPrefix.toString(),
+    suffixHex: options.suffix ? options.suffix.hex : '',
+    stride: options.stride.toString(),
+    rangeHex: initialRange,
+    ratePerSec: 0,
+    lastBookHex: '',
+    lastMeetHex: '',
     lastD2: '0',
-    lastBookHex: '—',
-    lastMeetHex: '—',
-    lastPointHex: '—',
     receipt: null,
     postProcessing: null,
   };
 
-  state.run = run;
-  render();
+  const campaign = {
+    runId,
+    options,
+    candidates,
+    publicKeyHex,
+    expectedAddress,
+    maxDurationMs,
+    candidateIdx: 0,
+    windowStep: 0,
+    halted: false,
+    sliceChecked: new Array(options.workers).fill(0),
+    sliceDone: 0,
+    activeJobId: 0,
+    pendingStopReason: null,
+  };
+  activeCampaign = campaign;
 
-  try {
-    const worker = new Worker(new URL('./mitm-worker.js', import.meta.url), { type: 'module' });
-    activeWorker = worker;
-    elapsedTimer = setInterval(() => {
-      if (state.run?.id === runId && state.run.status === 'running') {
-        updateLiveScanDom();
+  const remainingMs = () => {
+    if (campaign.maxDurationMs === null) return null;
+    return Math.max(0, campaign.maxDurationMs - (performance.now() - state.run.startedPerf));
+  };
+
+  const launchNextWindow = () => {
+    if (campaign.halted || state.run?.id !== runId || state.run.status !== 'running') return;
+    if (state.run.stopping) {
+      finalizeRun('stopped');
+      return;
+    }
+    const rem = remainingMs();
+    if (rem !== null && rem <= 0) {
+      finalizeRun('time_limit');
+      return;
+    }
+
+    // Advance to next valid (candidateIdx, windowStep)
+    let cand = null;
+    let offset = null;
+    while (campaign.candidateIdx < campaign.candidates.length) {
+      if (options.autoWindows > 0 && campaign.windowStep >= options.autoWindows) {
+        campaign.candidateIdx += 1;
+        campaign.windowStep = 0;
+        continue;
       }
-    }, 100);
+      cand = campaign.candidates[campaign.candidateIdx];
+      offset = nextWindowOffset({
+        centerOffset: options.startOffset,
+        windowSpan: options.windowSpan,
+        stepIndex: campaign.windowStep,
+        direction: options.direction,
+        maxSpace: cand.maxSpace,
+      });
+      if (offset === null) {
+        campaign.candidateIdx += 1;
+        campaign.windowStep = 0;
+        continue;
+      }
+      break;
+    }
 
-    worker.onmessage = ({ data }) => {
-      if (!data || data.runId !== runId || state.run?.id !== runId) return;
-      const prevPhase = state.run.phase;
-      state.run.phase = data.phase ?? state.run.phase;
-      state.run.bookBuilt = data.bookBuilt ?? state.run.bookBuilt;
-      state.run.giantChecked = data.giantChecked ?? state.run.giantChecked;
-      state.run.elapsedMs = data.elapsedMs ?? currentElapsedMs();
-      state.run.bookElapsedMs = data.bookElapsedMs ?? state.run.bookElapsedMs;
-      state.run.ratePerSec = data.ratePerSec ?? state.run.ratePerSec;
-      state.run.opsSaved = data.opsSaved ?? state.run.opsSaved;
-      if (data.lastD1 !== undefined) state.run.lastD1 = data.lastD1;
-      if (data.lastD2 !== undefined) state.run.lastD2 = data.lastD2;
-      if (data.lastBookHex !== undefined) state.run.lastBookHex = data.lastBookHex;
-      if (data.lastMeetHex !== undefined) state.run.lastMeetHex = data.lastMeetHex;
-      if (data.lastPointHex !== undefined) state.run.lastPointHex = data.lastPointHex;
+    if (offset === null || !cand) {
+      finalizeRun('exhausted');
+      return;
+    }
 
-      if (data.type === 'progress') {
-        if (prevPhase !== state.run.phase) {
-          render();
-        } else {
+    const rawWinOpts = {
+      strategy: options.strategy,
+      bookSize: options.bookSize || DEFAULT_BOOK_SIZE,
+      giantSteps: options.giantSteps,
+      maxSeconds: options.maxSeconds ? String(options.maxSeconds) : '',
+      lastBits: options.lastBits ?? DEFAULT_LAST_BITS,
+      middleBits: options.middleBits ?? 32,
+      upperPrefix: cand.kind === 'prefix' ? cand.upperPrefix : `0x${options.upperPrefix.toString(16)}`,
+      suffixHex: cand.kind === 'suffix' ? cand.suffixHex : (options.suffix ? options.suffix.hex : '0xaaaa'),
+      startOffset: offset.toString(),
+      strideOverride: options.strategy === 'pure_mitm' ? options.stride.toString() : '',
+      workers: options.workers,
+      autoWindows: 1,
+      direction: options.direction,
+    };
+    const validatedWin = validateMitmOptions(rawWinOpts);
+    const rangeHex = computeScalarRangeHex(validatedWin, offset);
+
+    state.run.phase = 'meet';
+    state.run.currentCandidateIndex = campaign.candidateIdx;
+    state.run.candidatesTested = Math.max(state.run.candidatesTested, campaign.candidateIdx + 1);
+    state.run.activeCandidateLabel = cand.label;
+    state.run.currentWindowIndex = campaign.windowStep;
+    state.run.currentOffset = offset.toString();
+    state.run.upperPrefix = validatedWin.upperPrefix.toString();
+    state.run.suffixHex = validatedWin.suffix ? validatedWin.suffix.hex : '';
+    state.run.rangeHex = rangeHex;
+    state.run.giantChecked = 0;
+    if (options.strategy !== 'hybrid_seq_addr') {
+      state.run.bookBuilt = options.bookSize;
+      // Compute next offset after this window completes
+      const afterOff = nextWindowOffset({
+        centerOffset: options.startOffset,
+        windowSpan: options.windowSpan,
+        stepIndex: campaign.windowStep + 1,
+        direction: options.direction,
+        maxSpace: cand.maxSpace,
+      });
+      state.run.nextResumeOffset = (afterOff ?? (offset + options.windowSpan)).toString();
+    } else {
+      state.run.nextResumeOffset = (offset + BigInt(options.giantSteps)).toString();
+    }
+
+    jobCounter += 1;
+    const jobId = jobCounter;
+    campaign.activeJobId = jobId;
+    campaign.sliceChecked.fill(0);
+    campaign.sliceDone = 0;
+    campaign.pendingStopReason = null;
+
+    const totalG = options.giantSteps;
+    const wCount = pool.length;
+    const baseSlice = Math.floor(totalG / wCount);
+    const extra = totalG % wCount;
+    let cursor = 0;
+    let activeSlices = 0;
+
+    for (let i = 0; i < wCount; i += 1) {
+      const count = baseSlice + (i < extra ? 1 : 0);
+      if (count <= 0) {
+        campaign.sliceDone += 1;
+        continue;
+      }
+      activeSlices += 1;
+      const sliceStart = cursor;
+      cursor += count;
+      const entry = pool[i];
+      entry.worker.onmessage = (ev) => {
+        const msg = ev.data ?? {};
+        if (campaign.halted || msg.runId !== runId || msg.jobId !== jobId) return;
+
+        if (msg.type === 'progress') {
+          campaign.sliceChecked[i] = msg.giantChecked || 0;
+          const sumG = campaign.sliceChecked.reduce((a, b) => a + b, 0);
+          state.run.giantChecked = sumG;
+          state.run.totalOpsExecuted = state.run.completedOps + sumG;
+          const elapsed = Math.max(performance.now() - state.run.startedPerf, 0.01);
+          state.run.ratePerSec = (state.run.totalOpsExecuted * 1000) / elapsed;
+          if (msg.lastMeetHex) state.run.lastMeetHex = msg.lastMeetHex;
+          if (msg.lastPointHex) state.run.lastMeetHex = msg.lastPointHex;
+          if (msg.lastD2) state.run.lastD2 = msg.lastD2;
           updateLiveScanDom();
+          return;
         }
+
+        if (msg.type === 'match') {
+          campaign.halted = true;
+          campaign.sliceChecked[i] = msg.giantChecked || 0;
+          const sumG = campaign.sliceChecked.reduce((a, b) => a + b, 0);
+          state.run.giantChecked = sumG;
+          state.run.totalOpsExecuted = state.run.completedOps + sumG;
+          stopAllPoolWorkers();
+          finalizeRun('match', {
+            d1: msg.d1,
+            d2: msg.d2,
+            scalarDecimal: msg.scalarDecimal,
+            scalarHex: msg.scalarHex,
+            verified: Boolean(msg.verified),
+            receipt: msg.receipt,
+            lastD2: msg.d2,
+            lastMeetHex: msg.lastMeetHex || msg.lastPointHex || state.run.lastMeetHex,
+          });
+          return;
+        }
+
+        if (msg.type === 'error') {
+          campaign.halted = true;
+          stopAllPoolWorkers();
+          finalizeRun('error', { message: msg.message || 'Worker error.' });
+          return;
+        }
+
+        if (msg.type === 'exhausted' || msg.type === 'stopped' || msg.type === 'time_limit') {
+          campaign.sliceChecked[i] = msg.giantChecked || 0;
+          campaign.sliceDone += 1;
+          if (msg.type === 'stopped') {
+            campaign.pendingStopReason = 'stopped';
+            stopAllPoolWorkers();
+          } else if (msg.type === 'time_limit' && campaign.pendingStopReason !== 'stopped') {
+            campaign.pendingStopReason = 'time_limit';
+            stopAllPoolWorkers();
+          }
+          const sumG = campaign.sliceChecked.reduce((a, b) => a + b, 0);
+          state.run.giantChecked = sumG;
+          state.run.totalOpsExecuted = state.run.completedOps + sumG;
+
+          if (campaign.sliceDone >= wCount) {
+            if (campaign.pendingStopReason) {
+              // Partial window halted: point resume offset to the start of this unfinished window so nothing is skipped!
+              state.run.nextResumeOffset = offset.toString();
+              finalizeRun(campaign.pendingStopReason);
+              return;
+            }
+            // Full window completed!
+            state.run.completedOps += sumG;
+            state.run.totalOpsExecuted = state.run.completedOps;
+            state.run.windowsCompleted += 1;
+            const winKeys = options.strategy === 'hybrid_seq_addr'
+              ? BigInt(totalG)
+              : BigInt(options.bookSize) * BigInt(totalG);
+            state.run.completedWindowsKeys = (BigInt(state.run.completedWindowsKeys) + winKeys).toString();
+            state.run.totalKeysCovered = state.run.completedWindowsKeys;
+            state.run.bookReused = options.strategy !== 'hybrid_seq_addr';
+            campaign.windowStep += 1;
+            updateLiveScanDom();
+            launchNextWindow();
+          }
+        }
+      };
+      entry.worker.onerror = (err) => {
+        if (campaign.halted) return;
+        campaign.halted = true;
+        stopAllPoolWorkers();
+        finalizeRun('error', { message: err?.message || 'Worker crashed unexpectedly.' });
+      };
+      entry.worker.postMessage({
+        type: 'meet_slice',
+        runId,
+        jobId,
+        workerIndex: i,
+        publicKeyHex: campaign.publicKeyHex,
+        expectedAddress: campaign.expectedAddress,
+        options: rawWinOpts,
+        sliceStart,
+        sliceCount: count,
+        maxDurationMs: rem,
+        chunkSize: options.strategy === 'hybrid_seq_addr' ? 512 : 1024,
+        bookElapsedMs: state.run.bookElapsedMs,
+        bookReused: state.run.bookReused,
+      });
+    }
+    if (activeSlices === 0) finalizeRun('exhausted');
+    updateLiveScanDom();
+  };
+
+  render();
+  elapsedTimer = setInterval(() => {
+    if (state.run?.status === 'running') updateLiveScanDom();
+  }, 100);
+
+  if (options.strategy === 'hybrid_seq_addr') {
+    launchNextWindow();
+    return;
+  }
+
+  // Phase 1: check if all workers already have the Book cached for `options.bookSize`.
+  const missingPeers = pool.slice(1).filter((e) => e.bookSize !== options.bookSize);
+  if (pool[0].bookSize === options.bookSize && missingPeers.length === 0) {
+    state.run.bookBuilt = options.bookSize;
+    state.run.bookReused = true;
+    state.run.bookElapsedMs = 0;
+    state.run.lastBookHex = 'cached';
+    launchNextWindow();
+    return;
+  }
+
+  jobCounter += 1;
+  const buildJobId = jobCounter;
+  const needShare = missingPeers.length > 0;
+  const w0 = pool[0];
+  w0.worker.onmessage = (ev) => {
+    const msg = ev.data ?? {};
+    if (campaign.halted || msg.runId !== runId || msg.jobId !== buildJobId) return;
+
+    if (msg.type === 'progress') {
+      state.run.bookBuilt = msg.bookBuilt || 0;
+      state.run.bookElapsedMs = msg.bookElapsedMs || 0;
+      state.run.totalOpsExecuted = msg.bookBuilt || 0;
+      state.run.ratePerSec = msg.ratePerSec || 0;
+      if (msg.lastBookHex) state.run.lastBookHex = msg.lastBookHex;
+      updateLiveScanDom();
+      return;
+    }
+
+    if (msg.type === 'stopped' || msg.type === 'time_limit') {
+      campaign.halted = true;
+      state.run.bookBuilt = msg.bookBuilt || 0;
+      state.run.totalOpsExecuted = msg.bookBuilt || 0;
+      finalizeRun(msg.type === 'stopped' ? 'stopped' : 'time_limit');
+      return;
+    }
+
+    if (msg.type === 'error') {
+      campaign.halted = true;
+      finalizeRun('error', { message: msg.message || 'Book build error.' });
+      return;
+    }
+
+    if (msg.type === 'book_ready') {
+      w0.bookSize = options.bookSize;
+      state.run.bookBuilt = options.bookSize;
+      state.run.bookReused = Boolean(msg.reused);
+      state.run.bookElapsedMs = msg.reused ? 0 : (msg.elapsedMs || 0);
+      if (!msg.reused) {
+        state.run.completedOps += options.bookSize;
+        state.run.totalOpsExecuted = state.run.completedOps;
+      }
+      if (msg.lastBookHex) state.run.lastBookHex = msg.lastBookHex;
+
+      if (!needShare) {
+        launchNextWindow();
         return;
       }
 
-      terminateWorker();
-      state.run.status = data.type;
-      state.run.stopping = false;
-      state.run.stopReason = data.stopReason || null;
-      state.run.haltedEarly = Boolean(data.haltedEarly);
-      state.run.d1 = data.d1 || null;
-      state.run.d2 = data.d2 || null;
-      state.run.scalarDecimal = data.scalarDecimal || null;
-      state.run.scalarHex = data.scalarHex || null;
-      state.run.verified = Boolean(data.verified);
-      state.run.receipt = data.receipt || null;
-      state.run.message = data.message || '';
-      state.run.postProcessing = buildMitmPostProcessingReport(state.run);
-      recordHistory(state.run);
-      render();
-    };
-
-    worker.onerror = (event) => {
-      if (state.run?.id !== runId) return;
-      terminateWorker();
-      state.run.status = 'error';
-      state.run.stopping = false;
-      state.run.stopReason = 'WORKER_ERROR';
-      state.run.elapsedMs = currentElapsedMs();
-      state.run.message = event?.message || 'Web Worker crashed unexpectedly.';
-      state.run.postProcessing = buildMitmPostProcessingReport(state.run);
-      recordHistory(state.run);
-      render();
-    };
-
-    worker.postMessage({
-      type: 'start',
-      runId,
-      publicKeyHex: targetPubKey,
-      expectedAddress: targetAddress,
-      options: {
-        strategy: state.strategy,
-        bookSize: state.bookSize,
-        giantSteps: state.giantSteps,
-        maxSeconds: state.maxSeconds,
-        lastBits: state.lastBits,
-        upperPrefix: state.upperPrefix,
-        startOffset: state.startOffset,
-        suffixHex: state.suffixHex,
-        strideOverride: state.strideOverride,
-      },
-    });
-  } catch (error) {
-    terminateWorker();
-    state.run.status = 'error';
-    state.run.stopReason = 'WORKER_ERROR';
-    state.run.message = error?.message ?? String(error);
-    state.run.postProcessing = buildMitmPostProcessingReport(state.run);
-    recordHistory(state.run);
-    render();
-  }
+      // Broadcast compact typed arrays to peers missing this bookSize.
+      state.run.phase = 'broadcast';
+      updateLiveScanDom();
+      let loaded = 0;
+      const keysArr = msg.keys;
+      const valsArr = msg.vals;
+      const infIndex = msg.infIndex;
+      for (const peer of missingPeers) {
+        peer.worker.onmessage = (pev) => {
+          const pmsg = pev.data ?? {};
+          if (campaign.halted || pmsg.runId !== runId) return;
+          if (pmsg.type === 'book_loaded') {
+            peer.bookSize = options.bookSize;
+            loaded += 1;
+            if (loaded >= missingPeers.length) {
+              launchNextWindow();
+            }
+          } else if (pmsg.type === 'error') {
+            campaign.halted = true;
+            finalizeRun('error', { message: pmsg.message || 'Failed to load Book into peer worker.' });
+          }
+        };
+        peer.worker.postMessage({
+          type: 'load_book',
+          runId,
+          workerIndex: peer.index,
+          bookSize: options.bookSize,
+          keys: keysArr,
+          vals: valsArr,
+          infIndex,
+        });
+      }
+    }
+  };
+  w0.worker.onerror = (err) => {
+    if (campaign.halted) return;
+    campaign.halted = true;
+    finalizeRun('error', { message: err?.message || 'Book worker crashed.' });
+  };
+  w0.worker.postMessage({
+    type: 'build_book',
+    runId,
+    jobId: buildJobId,
+    bookSize: options.bookSize,
+    maxDurationMs: remainingMs(),
+    chunkSize: 1024,
+    shareBook: needShare,
+  });
 }
 
-function stopScan() {
-  if (!isRunning() || !activeWorker || state.run.stopping) return;
+function runIntegrityProof() {
+  if (state.integrity.running || isRunning()) return;
+  if (integrityWorker) {
+    integrityWorker.terminate();
+    integrityWorker = null;
+  }
+  // Pick a fresh random 48-bit upper prefix so the test proves recovery with nonzero upper bits.
+  const rnd = new Uint32Array(2);
+  globalThis.crypto.getRandomValues(rnd);
+  const randPrefix = (BigInt(rnd[0]) << 16n) | BigInt(rnd[1] & 0xffff);
+  const proofOpts = validateMitmOptions({
+    strategy: 'hybrid_low_bits',
+    lastBits: 64,
+    upperPrefix: `0x${randPrefix.toString(16)}`,
+    startOffset: '0',
+    bookSize: 8_192,
+    giantSteps: 8_192, // 2^26 = 67,108,864 real secp256k1 keys
+  });
+  const secret = buildSyntheticMitmTarget(proofOpts, { preferFarEdge: true });
+  const expectedScalar = (randPrefix << 64n) + BigInt(secret.sampleD1) + BigInt(secret.sampleD2);
+
+  state.integrity = { running: true, result: null, error: '' };
+  render();
+
+  const w = new Worker(new URL('./mitm-worker.js', import.meta.url), { type: 'module' });
+  integrityWorker = w;
+  const started = performance.now();
+
+  w.onmessage = (ev) => {
+    const msg = ev.data ?? {};
+    if (msg.type === 'match') {
+      const elapsedMs = Math.max(performance.now() - started, 0.01);
+      const totalOps = (msg.bookBuilt || 0) + (msg.giantChecked || 0);
+      const exactMatch = BigInt(msg.scalarDecimal) === expectedScalar && Boolean(msg.verified);
+      w.terminate();
+      integrityWorker = null;
+      state.integrity = {
+        running: false,
+        error: '',
+        result: {
+          address: secret.address,
+          d1: msg.d1,
+          d2: msg.d2,
+          scalarHex: msg.scalarHex,
+          totalOps,
+          elapsedMs,
+          opsPerSec: (totalOps * 1000) / elapsedMs,
+          effKeysPerSec: (67_108_864 * 1000) / elapsedMs,
+          exactMatch,
+        },
+      };
+      render();
+      toast('Real-scan integrity proof passed! Exact 256-bit secret recovered.');
+    } else if (msg.type === 'exhausted' || msg.type === 'error') {
+      w.terminate();
+      integrityWorker = null;
+      state.integrity = {
+        running: false,
+        result: null,
+        error: msg.message || 'Window exhausted without recovering synthetic secret.',
+      };
+      render();
+    }
+  };
+  w.onerror = (err) => {
+    w.terminate();
+    integrityWorker = null;
+    state.integrity = { running: false, result: null, error: err?.message || 'Worker error.' };
+    render();
+  };
+  // Pass ONLY public key & address — NEVER the secret d!
+  w.postMessage({
+    type: 'start',
+    runId: 999_001,
+    publicKeyHex: secret.publicKeyHex,
+    expectedAddress: secret.address,
+    options: {
+      strategy: 'hybrid_low_bits',
+      lastBits: 64,
+      upperPrefix: `0x${randPrefix.toString(16)}`,
+      startOffset: '0',
+      bookSize: 8_192,
+      giantSteps: 8_192,
+    },
+  });
+}
+
+function requestStop() {
+  if (!isRunning() || state.run.stopping) return;
   state.run.stopping = true;
-  activeWorker.postMessage({ type: 'stop' });
+  stopAllPoolWorkers();
   render();
 }
 
 function resetWorkspace() {
   if (isRunning()) return;
   state.run = null;
-  state.addressInput = '';
-  state.publicKeyInput = '';
-  state.lastBits = String(DEFAULT_LAST_BITS);
-  state.upperPrefix = '0x0';
-  state.suffixHex = '0xaaaa';
-  state.startOffset = '0';
-  state.bookSize = String(DEFAULT_BOOK_SIZE);
-  state.giantSteps = String(DEFAULT_GIANT_STEPS);
-  state.strideOverride = '';
-  state.maxSeconds = '';
   state.formError = '';
   render();
 }
 
-app?.addEventListener('input', (event) => {
-  const t = event.target;
-  if (t.id === 'target-address') {
-    state.addressInput = t.value;
-    state.formError = '';
-    updateValidationDom();
-  } else if (t.id === 'target-pubkey') {
-    state.publicKeyInput = t.value;
-    state.formError = '';
-    updateValidationDom();
-  } else if (t.id === 'last-bits') {
-    state.lastBits = t.value;
-    state.formError = '';
-    const v = Number(t.value.replace(/[,\s_]/g, ''));
-    document.querySelectorAll('[data-bits-preset]').forEach((b) => b.classList.toggle('active', Number(b.dataset.bitsPreset) === v));
-    updateIdleBudgetDom();
-  } else if (t.id === 'upper-prefix') {
-    state.upperPrefix = t.value;
-    state.formError = '';
-    updateIdleBudgetDom();
-  } else if (t.id === 'suffix-hex') {
-    state.suffixHex = t.value;
-    state.formError = '';
-    updateIdleBudgetDom();
-  } else if (t.id === 'start-offset') {
-    state.startOffset = t.value;
-    state.formError = '';
-    updateIdleBudgetDom();
-  } else if (t.id === 'book-size') {
-    state.bookSize = t.value;
-    state.formError = '';
-    const v = Number(t.value.replace(/[,\s_]/g, ''));
-    document.querySelectorAll('[data-book-preset]').forEach((b) => b.classList.toggle('active', Number(b.dataset.bookPreset) === v));
-    updateIdleBudgetDom();
-  } else if (t.id === 'giant-steps') {
-    state.giantSteps = t.value;
-    state.formError = '';
-    const v = Number(t.value.replace(/[,\s_]/g, ''));
-    document.querySelectorAll('[data-giant-preset]').forEach((b) => b.classList.toggle('active', Number(b.dataset.giantPreset) === v));
-    updateIdleBudgetDom();
-  } else if (t.id === 'stride-override') {
-    state.strideOverride = t.value;
-    state.formError = '';
-    updateIdleBudgetDom();
-  } else if (t.id === 'max-seconds') {
-    state.maxSeconds = t.value;
-    state.formError = '';
-    const clean = t.value.trim().replace(/[,\s_]/g, '');
-    const cur = clean && clean !== '0' ? Number(clean) : null;
-    document.querySelectorAll('[data-time-preset]').forEach((b) => {
-      const val = b.dataset.timePreset === '' ? null : Number(b.dataset.timePreset);
-      b.classList.toggle('active', val === cur);
+function applySyntheticTarget() {
+  if (isRunning()) return;
+  const parsed = safeCurrentOptions();
+  if (!parsed.ok) {
+    state.formError = parsed.error;
+    render();
+    return;
+  }
+  const sample = buildSyntheticMitmTarget(parsed.options);
+  state.addressInput = sample.address;
+  state.publicKeyInput = sample.publicKeyHex;
+  state.formError = '';
+  state.run = null;
+  render();
+  toast('Loaded fresh ephemeral in-window secp256k1 target (secret hidden from worker).');
+}
+
+function executeVerifier() {
+  const v = state.verifier;
+  try {
+    const receipt = verifyMitmMatch({
+      d1: v.d1,
+      d2: v.d2,
+      base: v.base || '0',
+      suffixHex: v.suffixHex,
+      publicKeyHex: v.publicKeyHex,
+      expectedAddress: v.expectedAddress,
     });
-    updateIdleBudgetDom();
-  } else if (t.id === 'vf-pubkey') {
-    state.verifier.publicKeyHex = t.value;
-    state.verifier.error = '';
-  } else if (t.id === 'vf-addr') {
-    state.verifier.expectedAddress = t.value;
-    state.verifier.error = '';
-  } else if (t.id === 'vf-d1') {
-    state.verifier.d1 = t.value;
-    state.verifier.error = '';
-  } else if (t.id === 'vf-d2') {
-    state.verifier.d2 = t.value;
-    state.verifier.error = '';
-  } else if (t.id === 'vf-base') {
-    state.verifier.base = t.value;
-    state.verifier.error = '';
-  } else if (t.id === 'vf-suffix') {
-    state.verifier.suffixHex = t.value;
-    state.verifier.error = '';
+    v.error = '';
+    v.receipt = receipt;
+  } catch (error) {
+    v.error = error?.message ?? String(error);
+    v.receipt = null;
   }
-});
+  render();
+}
 
-app?.addEventListener('change', (event) => {
-  const t = event.target;
-  if (t.name === 'mitm-strategy' && !isRunning()) {
-    state.strategy = t.value;
+function applyCheckpoint(rawText) {
+  try {
+    const cp = parseCheckpoint(rawText);
+    state.strategy = cp.strategy;
+    state.addressInput = cp.addressInput;
+    state.publicKeyInput = cp.publicKeyInput;
+    state.lastBits = cp.lastBits;
+    state.middleBits = cp.middleBits;
+    state.upperPrefix = cp.upperPrefix;
+    state.suffixHex = cp.suffixHex;
+    state.batchList = cp.batchList;
+    state.startOffset = cp.startOffset;
+    state.bookSize = cp.bookSize;
+    state.giantSteps = cp.giantSteps;
+    state.strideOverride = cp.strideOverride;
+    state.workers = cp.workers;
+    state.autoWindows = cp.autoWindows;
+    state.direction = cp.direction;
+    state.maxSeconds = cp.maxSeconds;
     state.formError = '';
-    render();
-  }
-});
-
-app?.addEventListener('toggle', (event) => {
-  if (event.target.id === 'advanced-stride') {
-    state.advancedOpen = event.target.open;
-  }
-}, true);
-
-app?.addEventListener('click', (event) => {
-  const tabBtn = event.target.closest('[data-mitm-tab]');
-  if (tabBtn) {
-    const next = tabBtn.dataset.mitmTab;
-    if (next && TABS.some(([id]) => id === next) && state.tab !== next) {
-      state.tab = next;
-      render();
-    }
-    return;
-  }
-
-  const bitsBtn = event.target.closest('[data-bits-preset]');
-  if (bitsBtn && !isRunning()) {
-    state.lastBits = String(bitsBtn.dataset.bitsPreset);
-    state.formError = '';
-    render();
-    return;
-  }
-  const bookBtn = event.target.closest('[data-book-preset]');
-  if (bookBtn && !isRunning()) {
-    state.bookSize = String(bookBtn.dataset.bookPreset);
-    state.formError = '';
-    render();
-    return;
-  }
-  const giantBtn = event.target.closest('[data-giant-preset]');
-  if (giantBtn && !isRunning()) {
-    state.giantSteps = String(giantBtn.dataset.giantPreset);
-    state.formError = '';
-    render();
-    return;
-  }
-  const timeBtn = event.target.closest('[data-time-preset]');
-  if (timeBtn && !isRunning()) {
-    state.maxSeconds = String(timeBtn.dataset.timePreset ?? '');
-    state.formError = '';
-    render();
-    return;
-  }
-
-  const copyBtn = event.target.closest('[data-copy]');
-  if (copyBtn) {
-    copyText(copyBtn.dataset.copy);
-    return;
-  }
-
-  if (event.target.closest('#start-scan')) { startScan(); return; }
-  if (event.target.closest('#stop-scan') || event.target.closest('#sb-stop')) { stopScan(); return; }
-  if (event.target.closest('#reset-scan')) { resetWorkspace(); return; }
-
-  const actionBtn = event.target.closest('[data-action]');
-  if (!actionBtn) return;
-  const action = actionBtn.dataset.action;
-
-  if (action === 'derive-address' && !isRunning()) {
-    const checked = validateTargetPair('', state.publicKeyInput);
-    if (!checked.valid) {
-      toast('Paste a valid secp256k1 public key first.', true);
-      return;
-    }
-    state.addressInput = checked.publicKey.derivedAddress;
-    render();
-    toast(`Derived EIP-55 address: ${checked.publicKey.derivedAddress}`);
-  } else if (action === 'generate-synthetic' && !isRunning()) {
-    const parsed = safeCurrentOptions();
-    if (!parsed.ok) {
-      toast(parsed.error, true);
-      return;
-    }
-    if (!globalThis.crypto?.getRandomValues) {
-      toast('Secure browser randomness is unavailable in this context.', true);
-      return;
-    }
-    const sample = buildSyntheticMitmTarget(parsed.options);
-    state.publicKeyInput = sample.publicKeyHex;
-    state.addressInput = sample.address;
-    state.formError = '';
-    render();
-    toast('Generated ephemeral synthetic secp256k1 target inside your configured window (secret discarded).');
-  } else if (action === 'advance-offset' && !isRunning()) {
-    state.startOffset = String(actionBtn.dataset.nextOffset || '0');
     state.run = null;
+    render();
+    toast(`Checkpoint loaded · resuming at offset ${formatBigIntCompact(BigInt(cp.startOffset))} (${cp.cumulativeWindows} prior window(s)).`);
+  } catch (error) {
+    toast(`Invalid checkpoint: ${error?.message ?? String(error)}`, true);
+  }
+}
+
+app.addEventListener('click', (event) => {
+  const target = event.target.closest('button, [data-action]');
+  if (!target) return;
+
+  if (target.dataset.mitmTab) {
+    state.tab = target.dataset.mitmTab;
+    render();
+    return;
+  }
+  if (target.dataset.copy !== undefined) {
+    copyText(target.dataset.copy);
+    return;
+  }
+  if (target.id === 'start-scan') {
+    startCampaign();
+    return;
+  }
+  if (target.id === 'stop-scan') {
+    requestStop();
+    return;
+  }
+  if (target.id === 'reset-scan') {
+    resetWorkspace();
+    return;
+  }
+  if (target.id === 'btn-integrity-proof') {
+    runIntegrityProof();
+    return;
+  }
+  if (target.dataset.winBook && target.dataset.winGiant && !isRunning()) {
+    state.bookSize = target.dataset.winBook;
+    state.giantSteps = target.dataset.winGiant;
+    // Automatically reduce worker count if total Book RAM would exceed safety cap.
+    const perW = estimateCompactBookBytes(Number(state.bookSize));
+    const maxSafeW = Math.max(1, Math.floor(MAX_TOTAL_BOOK_RAM_BYTES / Math.max(1, perW)));
+    if (Number(state.workers) > maxSafeW) {
+      state.workers = String(maxSafeW);
+      toast(`Adjusted workers to ${maxSafeW} to stay under ${formatBytes(MAX_TOTAL_BOOK_RAM_BYTES)} Book RAM.`);
+    }
     state.formError = '';
     render();
-    toast(`Advanced start offset to ${state.startOffset}.`);
-  } else if (action === 'export-current' && state.run) {
-    const { startedPerf, stopping, ...rest } = state.run;
-    downloadJson(`mitm-run-${state.run.id}.json`, rest);
-  } else if (action === 'export-postproc' && state.run && state.run.status !== 'running') {
-    const report = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
-    downloadJson(`mitm-postproc-${state.run.id}.json`, report);
-  } else if (action === 'copy-postproc' && state.run && state.run.status !== 'running') {
-    const report = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
-    copyText(formatMitmPostProcessingText(report, state.run));
-  } else if (action === 'export-history' && state.history.length) {
-    downloadJson('mitm-session-history.json', { exportedAt: new Date().toISOString(), runs: state.history });
-  } else if (action === 'clear-history') {
-    state.history = [];
+    return;
+  }
+  if (target.dataset.bookPreset && !isRunning()) {
+    state.bookSize = target.dataset.bookPreset;
+    const perW = estimateCompactBookBytes(Number(state.bookSize));
+    const maxSafeW = Math.max(1, Math.floor(MAX_TOTAL_BOOK_RAM_BYTES / Math.max(1, perW)));
+    if (Number(state.workers) > maxSafeW) state.workers = String(maxSafeW);
+    state.formError = '';
     render();
-  } else if (action === 'inspect-in-verifier' || action === 'verifier-from-run') {
-    const r = state.run?.receipt;
-    if (!r) return;
-    state.verifier.publicKeyHex = state.run.targetPubKey || '';
-    state.verifier.expectedAddress = state.run.targetAddress || '';
-    state.verifier.base = r.base;
-    state.verifier.suffixHex = r.suffix?.hex || '';
-    state.verifier.d1 = r.d1;
-    state.verifier.d2 = r.d2;
-    state.verifier.error = '';
-    state.verifier.receipt = r;
+    return;
+  }
+  if (target.dataset.giantPreset && !isRunning()) {
+    state.giantSteps = target.dataset.giantPreset;
+    state.formError = '';
+    render();
+    return;
+  }
+  if (target.dataset.bitsPreset && !isRunning()) {
+    state.lastBits = target.dataset.bitsPreset;
+    state.formError = '';
+    render();
+    return;
+  }
+  if (target.dataset.midPreset && !isRunning()) {
+    state.middleBits = target.dataset.midPreset;
+    state.formError = '';
+    render();
+    return;
+  }
+  if (target.dataset.autoPreset !== undefined && !isRunning()) {
+    state.autoWindows = target.dataset.autoPreset;
+    state.formError = '';
+    render();
+    return;
+  }
+  if (target.dataset.dir && !isRunning()) {
+    state.direction = target.dataset.dir === 'bidirectional' ? 'bidirectional' : 'forward';
+    render();
+    return;
+  }
+  if (target.dataset.timePreset !== undefined && !isRunning()) {
+    state.maxSeconds = target.dataset.timePreset;
+    state.formError = '';
+    render();
+    return;
+  }
+
+  const action = target.dataset.action;
+  if (action === 'load-synthetic') {
+    applySyntheticTarget();
+  } else if (action === 'clear-book-cache' && !isRunning()) {
+    clearWorkerPool(true);
+    render();
+    toast('Cleared cached Book from worker memory.');
+  } else if (action === 'import-checkpoint' && !isRunning()) {
+    const input = document.querySelector('#checkpoint-file-input');
+    if (input) input.click();
+  } else if (action === 'export-checkpoint' && state.run) {
+    const cp = serializeCheckpoint(state.run, currentFormSnapshot());
+    downloadJson(`seedlab-mitm-checkpoint-run-${state.run.id}.json`, cp);
+    toast('Saved resumable JSON checkpoint.');
+  } else if (action === 'advance-offset' && state.run && !isRunning()) {
+    const rep = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
+    state.startOffset = rep.checkpoint.nextResumeOffset;
+    state.run = null;
+    render();
+    toast(`Offset advanced to ${formatBigIntCompact(BigInt(state.startOffset))} — cached Book stays hot!`);
+  } else if (action === 'export-report-json' && state.run) {
+    const rep = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
+    downloadJson(`seedlab-mitm-report-run-${state.run.id}.json`, rep);
+    toast('Exported post-processing JSON report.');
+  } else if (action === 'copy-report-text' && state.run) {
+    const rep = state.run.postProcessing || buildMitmPostProcessingReport(state.run);
+    copyText(formatMitmPostProcessingText(rep, state.run));
+  } else if (action === 'open-in-verifier' && state.run?.receipt) {
+    const r = state.run.receipt;
+    state.verifier = {
+      publicKeyHex: state.run.targetPubKey || r.derivedPublicKeyUncompressed || '',
+      expectedAddress: state.run.targetAddress || r.derivedAddress || '',
+      base: r.base || '0',
+      suffixHex: r.suffix?.hex || '',
+      d1: r.d1,
+      d2: r.d2,
+      error: '',
+      receipt: r,
+    };
     state.tab = 'verifier';
     render();
   } else if (action === 'verifier-synthetic') {
-    if (!globalThis.crypto?.getRandomValues) {
-      toast('Secure browser randomness is unavailable in this context.', true);
-      return;
-    }
-    const opts = validateMitmOptions({
-      strategy: state.strategy === 'hybrid_seq_addr' ? 'hybrid_low_bits' : state.strategy,
-      bookSize: 4096,
-      giantSteps: 4096,
-      lastBits: 64,
-      upperPrefix: '0x1234abcd',
-      suffixHex: state.suffixHex || '0xaaaa',
-    });
-    const sample = buildSyntheticMitmTarget(opts);
-    state.verifier.publicKeyHex = sample.publicKeyHex;
-    state.verifier.expectedAddress = sample.address;
-    state.verifier.base = sample.sampleBase;
-    state.verifier.suffixHex = sample.sampleSuffixHex;
-    state.verifier.d1 = sample.sampleD1;
-    state.verifier.d2 = sample.sampleD2;
-    state.verifier.error = '';
-    state.verifier.receipt = verifyMitmMatch({
-      d1: sample.sampleD1,
-      d2: sample.sampleD2,
-      base: sample.sampleBase,
-      suffixHex: sample.sampleSuffixHex,
-      publicKeyHex: sample.publicKeyHex,
-      expectedAddress: sample.address,
-    });
-    render();
-    toast('Loaded & verified an ephemeral synthetic MITM match.');
-  } else if (action === 'verifier-execute') {
-    const v = state.verifier;
-    v.error = '';
-    try {
-      v.receipt = verifyMitmMatch({
-        d1: v.d1,
-        d2: v.d2,
-        base: v.base,
-        suffixHex: v.suffixHex,
-        publicKeyHex: v.publicKeyHex,
-        expectedAddress: v.expectedAddress,
-      });
-    } catch (error) {
-      v.receipt = null;
-      v.error = error?.message ?? String(error);
-    }
+    const sampleOpts = validateMitmOptions({ strategy: 'hybrid_suffix', suffixHex: '0xbeef', bookSize: 256, giantSteps: 256 });
+    const s = buildSyntheticMitmTarget(sampleOpts);
+    state.verifier = {
+      publicKeyHex: s.publicKeyHex,
+      expectedAddress: s.address,
+      base: s.sampleBase,
+      suffixHex: s.sampleSuffixHex,
+      d1: s.sampleD1,
+      d2: s.sampleD2,
+      error: '',
+      receipt: null,
+    };
+    executeVerifier();
+  } else if (action === 'verifier-from-run' && state.run?.receipt) {
+    const r = state.run.receipt;
+    state.verifier = {
+      publicKeyHex: state.run.targetPubKey || '',
+      expectedAddress: state.run.targetAddress || '',
+      base: r.base || '0',
+      suffixHex: r.suffix?.hex || '',
+      d1: r.d1,
+      d2: r.d2,
+      error: '',
+      receipt: r,
+    };
     render();
   } else if (action === 'verifier-clear') {
     state.verifier = { publicKeyHex: '', expectedAddress: '', base: '0', suffixHex: '', d1: '', d2: '', error: '', receipt: null };
     render();
-  } else if (action === 'export-verifier-receipt' && state.verifier.receipt) {
-    downloadJson('mitm-match-receipt.json', { exportedAt: new Date().toISOString(), ...state.verifier.receipt });
+  } else if (action === 'verifier-execute') {
+    executeVerifier();
+  } else if (action === 'export-history') {
+    downloadJson('seedlab-mitm-history.json', state.history);
+    toast('Exported session scan history.');
+  } else if (action === 'clear-history') {
+    state.history = [];
+    render();
   }
 });
 
-window.addEventListener('beforeunload', terminateWorker);
+app.addEventListener('change', (event) => {
+  const el = event.target;
+  if (el.name === 'mitm-strategy' && !isRunning()) {
+    state.strategy = el.value;
+    state.formError = '';
+    state.run = null;
+    render();
+    return;
+  }
+  if (el.id === 'worker-count' && !isRunning()) {
+    state.workers = el.value;
+    state.formError = '';
+    render();
+    return;
+  }
+  if (el.id === 'checkpoint-file-input' && el.files?.[0]) {
+    const file = el.files[0];
+    file.text().then((text) => applyCheckpoint(text)).catch(() => toast('Could not read checkpoint file.', true));
+    el.value = '';
+  }
+});
+
+app.addEventListener('input', (event) => {
+  const el = event.target;
+  const id = el.id;
+  if (id === 'target-address') {
+    state.addressInput = el.value;
+    updateValidationDom();
+  } else if (id === 'target-pubkey') {
+    state.publicKeyInput = el.value;
+    updateValidationDom();
+  } else if (id === 'last-bits') {
+    state.lastBits = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'middle-bits') {
+    state.middleBits = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'upper-prefix') {
+    state.upperPrefix = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'suffix-hex') {
+    state.suffixHex = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'start-offset') {
+    state.startOffset = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'mm-batch-list') {
+    state.batchList = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'book-size') {
+    state.bookSize = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'giant-steps') {
+    state.giantSteps = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'auto-windows') {
+    state.autoWindows = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'max-seconds') {
+    state.maxSeconds = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'stride-override') {
+    state.strideOverride = el.value;
+    updateIdleBudgetDom();
+  } else if (id === 'vf-pubkey') {
+    state.verifier.publicKeyHex = el.value;
+  } else if (id === 'vf-addr') {
+    state.verifier.expectedAddress = el.value;
+  } else if (id === 'vf-d1') {
+    state.verifier.d1 = el.value;
+  } else if (id === 'vf-d2') {
+    state.verifier.d2 = el.value;
+  } else if (id === 'vf-base') {
+    state.verifier.base = el.value;
+  } else if (id === 'vf-suffix') {
+    state.verifier.suffixHex = el.value;
+  }
+});
+
+app.addEventListener('toggle', (event) => {
+  if (event.target.id === 'advanced-stride') state.advancedOpen = event.target.open;
+  if (event.target.id === 'batch-details') state.batchOpen = event.target.open;
+}, true);
+
+window.addEventListener('beforeunload', () => {
+  stopElapsedClock();
+  clearWorkerPool(true);
+  if (integrityWorker) integrityWorker.terminate();
+});
 
 render();
