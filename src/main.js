@@ -20,8 +20,10 @@ import { MAX_BATCH_FILE_BYTES, parseAddressBatch, parseRecoveryBatch, publicKeyR
 import { runRecoveryBatch } from './recovery-batch.js';
 import { createPuzzleCampaignSnapshot, puzzleCampaignContentMarkup, puzzleCampaignStatusMarkup } from './puzzle-campaigns.js';
 import { createNativePuzzleState, nativePuzzleMarkup, nativePuzzleRequest, nativePuzzleStatusMarkup, nextNativePuzzleChunk } from './native-puzzle.js';
-import { nativeScalarExportRequest, streamNativeScalarExportDownload } from './native-scalar-export.js';
-import { generateScalarBatch, parseScalarBatchRange } from './scalar-wallet.js';
+import { nativeScalarExportHealth, nativeScalarExportRequest, streamNativeScalarExportDownload } from './native-scalar-export.js';
+import { saveTextToExportFolder, utf8ByteLength } from './download-folder.js';
+import { nativeScalarExportByteCount, normalizeScalarExportFormat, scalarExportFileName, scalarTsvToCsv, SCALAR_EXPORT_FORMATS } from './scalar-export-format.js';
+import { generateRandomScalarBatch, generateScalarBatch, parseScalarBatchRange, parseScalarSampleCount } from './scalar-wallet.js';
 import { collectWalletSpacePoints } from './wallet-space-data.js';
 import './style.css';
 
@@ -40,8 +42,10 @@ let selectedNetworkId = 'ethereum';
 const SEARCH_WORKER_CHUNK = 256;
 let searchLower = '1';
 let searchUpper = '10000';
-let boundedWallet = { result: null, error: '', busy: false, completed: 0, total: 0, mode: '', jobId: '', downloadBusy: false };
+let boundedWallet = { result: null, error: '', busy: false, completed: 0, total: 0, mode: '', jobId: '', downloadBusy: false, downloadProgress: null };
 let boundedWalletRunId = 0;
+let boundedWalletSelection = { mode: 'all', sampleCount: '500000', format: 'txt' };
+let downloadFolder = { handle: null, name: '', busy: false, error: '' };
 const selectedNetwork = () => NETWORKS[selectedNetworkId];
 let wallet = freshWallet();
 let passphrase = '';
@@ -271,8 +275,8 @@ function taprootDetails(privateKey) {
   };
 }
 
-function exportTextFile(filename, contents) {
-  const blob = new Blob([contents], { type: 'text/plain;charset=utf-8' });
+function exportTextFile(filename, contents, mimeType = 'text/plain;charset=utf-8') {
+  const blob = new Blob([contents], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -898,19 +902,113 @@ async function recoverBatchPublicKeys() {
   }
 }
 
+function boundedWalletDownloadProgressLabel(progress) {
+  const label = SCALAR_EXPORT_FORMATS[normalizeScalarExportFormat(boundedWalletSelection.format)].label;
+  const action = progress.phase === 'finalizing' ? `Finalizing ${label} on disk` : `Saving ${label}`;
+  return `${action} · ${progress.completed.toLocaleString()} / ${progress.total.toLocaleString()} bytes`;
+}
+
+function boundedWalletDownloadMarkup() {
+  const progress = boundedWallet.downloadProgress;
+  if (!boundedWallet.downloadBusy || !progress) return '';
+  const { label, extension } = SCALAR_EXPORT_FORMATS[normalizeScalarExportFormat(boundedWalletSelection.format)];
+  const percent = progress.total ? Math.min(100, 100 * progress.completed / progress.total) : 0;
+  return `<div class="dlog-live-progress bounded-wallet-result" role="status" aria-live="polite">
+    <b id="bounded-wallet-download-progress">${boundedWalletDownloadProgressLabel(progress)}</b>
+    <div class="search-progress"><span id="bounded-wallet-download-progress-bar" style="width:${percent}%"></span></div>
+    <p id="bounded-wallet-download-note">${progress.phase === 'finalizing' ? `All bytes received. Waiting for the browser to finish saving the ${label}…` : `Keep this tab open until “Saved and verified” appears. Chrome may show a temporary .crswap file while saving; use only the completed .${extension} file.`}</p>
+  </div>`;
+}
+
+function updateBoundedWalletDownloadProgress(progress) {
+  if (!boundedWallet.downloadBusy) return;
+  boundedWallet.downloadProgress = progress;
+  const labelElement = document.querySelector('#bounded-wallet-download-progress');
+  if (labelElement) labelElement.textContent = boundedWalletDownloadProgressLabel(progress);
+  const bar = document.querySelector('#bounded-wallet-download-progress-bar');
+  if (bar) bar.style.width = `${progress.total ? Math.min(100, 100 * progress.completed / progress.total) : 0}%`;
+  const note = document.querySelector('#bounded-wallet-download-note');
+  const { label, extension } = SCALAR_EXPORT_FORMATS[normalizeScalarExportFormat(boundedWalletSelection.format)];
+  if (note) note.textContent = progress.phase === 'finalizing'
+    ? `All bytes received. Waiting for the browser to finish saving the ${label}…`
+    : `Keep this tab open until “Saved and verified” appears. Chrome may show a temporary .crswap file while saving; use only the completed .${extension} file.`;
+}
+
+function downloadFolderMarkup() {
+  const supported = typeof globalThis.showDirectoryPicker === 'function';
+  const disabled = downloadFolder.busy || boundedWallet.downloadBusy || !supported;
+  return `<div class="search-file-row">
+    <div class="search-file-copy"><strong>Download folder</strong><small>${downloadFolder.handle
+      ? `Selected folder: <b>${escapeHtml(downloadFolder.name)}</b>. The browser hides the full drive path; confirm in the picker that it is on D: if that is where you want the export.`
+      : 'To save on D:, choose a folder on that drive (for example D:\\SeedlabExports). This app cannot change the browser’s global download drive by itself.'}</small></div>
+    <button class="search-file-button" id="choose-download-folder" type="button" ${disabled ? 'disabled' : ''}>${downloadFolder.busy ? 'Choosing…' : (downloadFolder.handle ? 'Change folder' : 'Choose folder')}</button>
+    ${downloadFolder.handle ? `<button class="search-file-clear" id="clear-download-folder" type="button" ${disabled ? 'disabled' : ''}>Use browser default</button>` : ''}
+  </div>
+  ${!supported ? '<p class="step-explanation subtle">Folder selection requires a desktop Chromium browser on HTTPS. You can still use the normal Save As dialog or browser download settings.</p>' : ''}
+  ${downloadFolder.error ? `<p class="search-file-error" role="alert">${escapeHtml(downloadFolder.error)}</p>` : ''}`;
+}
+
+async function chooseDownloadFolder() {
+  if (downloadFolder.busy || boundedWallet.downloadBusy) return;
+  if (typeof globalThis.showDirectoryPicker !== 'function') {
+    downloadFolder.error = 'This browser cannot choose a download folder. Use desktop Chrome/Edge on HTTPS, or change the browser download location in settings.';
+    render();
+    return;
+  }
+  downloadFolder.busy = true;
+  downloadFolder.error = '';
+  render();
+  try {
+    const handle = await globalThis.showDirectoryPicker({
+      id: 'seedlab-export-folder',
+      mode: 'readwrite',
+      startIn: downloadFolder.handle || 'downloads',
+    });
+    downloadFolder.handle = handle;
+    downloadFolder.name = handle.name || 'Selected folder';
+  } catch (error) {
+    if (error?.name !== 'AbortError') downloadFolder.error = error?.message ?? String(error);
+  } finally {
+    downloadFolder.busy = false;
+    render();
+  }
+}
+
+function clearDownloadFolder() {
+  if (downloadFolder.busy || boundedWallet.downloadBusy) return;
+  downloadFolder = { handle: null, name: '', busy: false, error: '' };
+  render();
+}
+
 function boundedWalletGeneratorMarkup() {
   const result = boundedWallet.result;
   const native = selectedNetworkId === 'ethereum';
   const progressPercent = boundedWallet.total ? Math.min(100, 100 * boundedWallet.completed / boundedWallet.total) : 0;
-  const generateLabel = boundedWallet.busy ? (boundedWallet.mode === 'native' ? 'Generating natively…' : 'Generating…') : 'Generate all addresses + private keys';
+  const randomSelected = boundedWalletSelection.mode === 'random';
+  const downloadFormat = normalizeScalarExportFormat(boundedWalletSelection.format);
+  const downloadLabel = SCALAR_EXPORT_FORMATS[downloadFormat].label;
+  const generateLabel = boundedWallet.busy
+    ? (boundedWallet.mode === 'native' ? 'Generating natively…' : 'Generating…')
+    : (randomSelected ? 'Generate random sample' : 'Generate all addresses + private keys');
   return `<div class="public-key-extract-panel bounded-wallet-panel" id="bounded-wallet-generator">
-    <strong>All addresses + private keys within these bounds</strong>
-    <p>Enumerates every scalar from lower through upper for ${escapeHtml(selectedNetwork().label)}, with no artificial row cap. The TXT contains only <code>address → tab → 32-byte private key</code> on each line, with no header or other information. ${native ? 'Ethereum uses the parallel native C service and streams the completed TXT directly to your chosen file—no whole-file browser Blob. The independent export service does not control the puzzle scanner.' : 'This network currently uses the slower browser generator, which holds the complete result in memory.'} <strong>The TXT contains sensitive private keys.</strong> Small or known intervals can be brute-forced; never use their keys for real funds.</p>
+    <strong>Addresses + private keys within these bounds</strong>
+    <p>Choose <b>All entries</b> to enumerate every scalar from lower through upper, or <b>Random sample</b> to export an exact number of unique random entries from that inclusive range. Every row pairs an address with its 32-byte private key. <b>TXT</b> is headerless and tab-separated; <b>CSV</b> adds an <code>address,private_key</code> header and uses comma separators for spreadsheet import. ${native ? 'Ethereum uses the parallel native C service and streams the completed export directly to your chosen file—no whole-file browser Blob. The independent export service does not control the puzzle scanner.' : 'This network currently uses the slower browser generator, which holds the complete result in memory.'} <strong>The export contains sensitive private keys.</strong> Small or known intervals can be brute-forced; never use their keys for real funds.</p>
+    <div class="candidate-range">
+      <label>Export mode<select id="bounded-wallet-mode" ${boundedWallet.busy || boundedWallet.downloadBusy ? 'disabled' : ''}><option value="all" ${randomSelected ? '' : 'selected'}>All entries in range</option><option value="random" ${randomSelected ? 'selected' : ''}>Random sample</option></select></label>
+      <label>Random entries<input id="bounded-wallet-sample-count" type="text" inputmode="numeric" value="${escapeHtml(boundedWalletSelection.sampleCount)}" ${randomSelected && !boundedWallet.busy && !boundedWallet.downloadBusy ? '' : 'disabled'} placeholder="500000"></label>
+    </div>
+    <p class="step-explanation subtle">Random sample count is exact entries, not lakhs: <code>500000</code> means 500,000 rows (5 lakh). It must be ≤ the inclusive range size. Sampling is without replacement, so private keys do not repeat.</p>
+    <div class="candidate-range">
+      <label>Download format<select id="bounded-wallet-format" ${boundedWallet.downloadBusy ? 'disabled' : ''}><option value="txt" ${downloadFormat === 'txt' ? 'selected' : ''}>TXT · tab-separated, no header</option><option value="csv" ${downloadFormat === 'csv' ? 'selected' : ''}>CSV · comma-separated, with header</option></select></label>
+    </div>
+    <p class="step-explanation subtle">CSV helps spreadsheet/database import, but it does not remove file-size or row limits: Excel worksheets stop at about 1,048,576 rows, and editors have their own limits. For larger exports, use a streaming viewer, database import, or split the range/sample into smaller files.</p>
+    ${downloadFolderMarkup()}
     ${native ? `<div class="point-worker-control"><label for="bounded-wallet-token">Native API access token <span class="subtle">(same token as native scanner controls)</span></label><input id="bounded-wallet-token" type="password" value="${escapeHtml(nativePuzzle.accessToken)}" ${boundedWallet.busy ? 'disabled' : ''} autocomplete="off" spellcheck="false" placeholder="Leave blank only for an unprotected local service"><small>Sent only as a same-origin bearer token. It is kept in page state, not persistent browser storage, and is never placed in the download URL.</small></div>` : ''}
-    <div class="dlog-actions"><button class="search-file-button" id="generate-bounded-wallet" type="button" ${boundedWallet.busy || boundedWallet.downloadBusy ? 'disabled' : ''}>${generateLabel}</button>${boundedWallet.busy ? '<button class="dlog-stop-button" id="stop-bounded-wallet" type="button">Cancel generation</button>' : ''}${result ? `<button class="search-file-button" id="download-bounded-wallet" type="button" ${boundedWallet.downloadBusy ? 'disabled' : ''}>${boundedWallet.downloadBusy ? 'Streaming download…' : 'Download TXT'}</button>` : ''}${result?.native ? '<button class="dlog-stop-button" id="delete-native-bounded-wallet" type="button">Delete server copy</button>' : ''}</div>
+    <div class="dlog-actions"><button class="search-file-button" id="generate-bounded-wallet" type="button" ${boundedWallet.busy || boundedWallet.downloadBusy ? 'disabled' : ''}>${generateLabel}</button>${boundedWallet.busy ? '<button class="dlog-stop-button" id="stop-bounded-wallet" type="button">Cancel generation</button>' : ''}${result ? `<button class="search-file-button" id="download-bounded-wallet" type="button" ${boundedWallet.downloadBusy ? 'disabled' : ''}>${boundedWallet.downloadBusy ? 'Streaming download…' : `Download ${downloadLabel}`}</button>` : ''}${result?.native ? `<button class="dlog-stop-button" id="delete-native-bounded-wallet" type="button" ${boundedWallet.downloadBusy ? 'disabled' : ''}>Delete server copy</button>` : ''}</div>
     ${boundedWallet.error ? `<p class="search-file-error" role="alert">${escapeHtml(boundedWallet.error)}</p>` : ''}
     ${boundedWallet.busy ? `<div class="dlog-live-progress bounded-wallet-result" role="status" aria-live="polite"><b id="bounded-wallet-progress">Generated ${boundedWallet.completed.toLocaleString()} / ${boundedWallet.total.toLocaleString()} rows</b><div class="search-progress"><span id="bounded-wallet-progress-bar" style="width:${progressPercent}%"></span></div><p>${boundedWallet.mode === 'native' ? 'Native C writes bounded chunks on the server. Cancel signals only this export job.' : 'Derivation runs in small JavaScript chunks and holds the result in browser memory.'}</p></div>` : ''}
-    ${result ? `<div class="dlog-live-progress bounded-wallet-result" aria-live="polite"><b>${result.count.toLocaleString()} rows ready · ${escapeHtml(result.networkLabel)}${result.ratePerSecond ? ` · ${result.ratePerSecond.toLocaleString()} rows/s` : ''}</b><p>Inclusive scalar range: <code>${escapeHtml(result.lower)}</code> – <code>${escapeHtml(result.upper)}</code></p><p>${result.native ? 'Native C export complete. Download streams to disk without loading the TXT into browser memory. The server copy expires after 30 minutes.' : 'Headerless browser-generated TXT is held in memory.'} <strong>Keep it secret.</strong>${result.downloaded ? ' Streamed download complete.' : ''}</p></div>` : ''}
+    ${boundedWalletDownloadMarkup()}
+    ${result ? `<div class="dlog-live-progress bounded-wallet-result" aria-live="polite"><b>${result.count.toLocaleString()} rows ready · ${escapeHtml(result.networkLabel)} · ${result.selectionMode === 'random' ? 'random sample' : 'all entries'}${result.ratePerSecond ? ` · ${result.ratePerSecond.toLocaleString()} rows/s` : ''}</b><p>Inclusive scalar range: <code>${escapeHtml(result.lower)}</code> – <code>${escapeHtml(result.upper)}</code></p><p>${result.native ? `Native C export complete${result.nativeVersion ? ` (exporter v${escapeHtml(result.nativeVersion)})` : ''}. Download streams to disk without loading the export into browser memory. The server copy expires after 30 minutes.` : 'Headerless browser-generated rows are held in memory.'} <strong>Keep it secret.</strong>${result.downloaded ? ` Saved and verified: <code>${escapeHtml(result.savedFileName || scalarExportFileName(result.fileName, downloadFormat))}</code>${result.savedFolderName ? ` in <code>${escapeHtml(result.savedFolderName)}</code>` : ''} · ${(result.savedBytes ?? result.bytes).toLocaleString()} bytes.` : ''}</p></div>` : ''}
   </div>`;
 }
 
@@ -922,7 +1020,7 @@ function resetBoundedWallet(error = '', stopNative = true) {
     }).catch(() => {});
   }
   boundedWalletRunId += 1;
-  boundedWallet = { result: null, error, busy: false, completed: 0, total: 0, mode: '', jobId: '', downloadBusy: false };
+  boundedWallet = { result: null, error, busy: false, completed: 0, total: 0, mode: '', jobId: '', downloadBusy: false, downloadProgress: null };
 }
 
 async function stopBoundedWalletGeneration() {
@@ -954,11 +1052,18 @@ function updateBoundedWalletProgress(completed, total) {
   if (bar) bar.style.width = `${total ? Math.min(100, 100 * completed / total) : 0}%`;
 }
 
-async function runNativeBoundedWallet({ range, runId, networkId, networkLabel }) {
+async function runNativeBoundedWallet({ range, runId, networkId, networkLabel, selectionMode, sampleCount }) {
   try {
+    // The static UI can deploy independently of the C export service. Fail
+    // clearly on an old backend instead of reporting its full-range size error
+    // as though the requested random sample were too large.
+    const runner = await nativeScalarExportHealth({ accessToken: nativePuzzle.accessToken });
+    if (runId !== boundedWalletRunId) return;
+    const body = { lower: range.start.toString(), upper: range.end.toString(), threads: 2, mode: selectionMode };
+    if (selectionMode === 'random') body.sampleCount = sampleCount.toString();
     const started = await nativeScalarExportRequest('start', {
       method: 'POST',
-      body: { lower: range.start.toString(), upper: range.end.toString(), threads: 2 },
+      body,
       accessToken: nativePuzzle.accessToken,
     });
     if (runId !== boundedWalletRunId) {
@@ -980,6 +1085,7 @@ async function runNativeBoundedWallet({ range, runId, networkId, networkLabel })
           result: {
             native: true,
             jobId: job.id,
+            nativeVersion: runner.version,
             fileName: job.fileName,
             count: Number(job.count),
             bytes: Number(job.bytes),
@@ -988,10 +1094,12 @@ async function runNativeBoundedWallet({ range, runId, networkId, networkLabel })
             upper: job.upper,
             networkId,
             networkLabel,
+            selectionMode,
+            sampleCount: selectionMode === 'random' ? sampleCount.toString() : null,
             downloaded: false,
           },
           error: '', busy: false, completed: Number(job.count), total: Number(job.count),
-          mode: 'native', jobId: job.id, downloadBusy: false,
+          mode: 'native', jobId: job.id, downloadBusy: false, downloadProgress: null,
         };
         render();
         return;
@@ -1018,21 +1126,36 @@ async function generateBoundedWallet() {
     return;
   }
 
+  const selectionMode = boundedWalletSelection.mode;
+  let sampleCount = null;
+  if (selectionMode === 'random') {
+    try {
+      sampleCount = parseScalarSampleCount(boundedWalletSelection.sampleCount.trim(), range.count);
+      if (!Number.isSafeInteger(Number(sampleCount))) throw new Error('Random sample count is too large for this generator.');
+    } catch (error) {
+      resetBoundedWallet(error?.message ?? String(error));
+      render();
+      return;
+    }
+  }
+  const total = selectionMode === 'random' ? Number(sampleCount) : Number(range.count);
   const runId = ++boundedWalletRunId;
   const networkId = selectedNetworkId;
   const networkLabel = selectedNetwork().label;
   const mode = networkId === 'ethereum' ? 'native' : 'browser';
-  boundedWallet = { result: null, error: '', busy: true, completed: 0, total: Number(range.count), mode, jobId: '', downloadBusy: false };
+  boundedWallet = { result: null, error: '', busy: true, completed: 0, total, mode, jobId: '', downloadBusy: false, downloadProgress: null };
   render();
   if (mode === 'native') {
-    await runNativeBoundedWallet({ range, runId, networkId, networkLabel });
+    await runNativeBoundedWallet({ range, runId, networkId, networkLabel, selectionMode, sampleCount });
     return;
   }
 
   try {
-    const output = await generateScalarBatch({
+    const generator = selectionMode === 'random' ? generateRandomScalarBatch : generateScalarBatch;
+    const output = await generator({
       lower: range.start.toString(),
       upper: range.end.toString(),
+      ...(selectionMode === 'random' ? { sampleCount: sampleCount.toString() } : {}),
       derive: (scalar) => {
         const privateKeyBytes = bigIntToBytes(scalar);
         try {
@@ -1058,13 +1181,18 @@ async function generateBoundedWallet() {
         upper: output.range.end.toString(),
         networkId,
         networkLabel,
+        selectionMode,
+        sampleCount: selectionMode === 'random' ? sampleCount.toString() : null,
+        fileName: selectionMode === 'random'
+          ? `address-private-keys-${networkId}-${output.range.start}-${output.range.end}-random-${output.count}.txt`
+          : `address-private-keys-${networkId}-${output.range.start}-${output.range.end}.txt`,
       },
       error: '', busy: false, completed: output.count, total: output.count,
-      mode: 'browser', jobId: '', downloadBusy: false,
+      mode: 'browser', jobId: '', downloadBusy: false, downloadProgress: null,
     };
   } catch (error) {
     if (runId !== boundedWalletRunId) return;
-    boundedWallet = { result: null, error: error?.message ?? String(error), busy: false, completed: 0, total: 0, mode: 'browser', jobId: '', downloadBusy: false };
+    boundedWallet = { result: null, error: error?.message ?? String(error), busy: false, completed: 0, total: 0, mode: 'browser', jobId: '', downloadBusy: false, downloadProgress: null };
   }
   if (runId === boundedWalletRunId) render();
 }
@@ -1072,27 +1200,67 @@ async function generateBoundedWallet() {
 async function downloadBoundedWallet() {
   const result = boundedWallet.result;
   if (!result || boundedWallet.downloadBusy) return;
-  if (!result.native) {
-    exportTextFile(`address-private-keys-${result.networkId}-${result.lower}-${result.upper}.txt`, result.text);
+  const format = normalizeScalarExportFormat(boundedWalletSelection.format);
+  const fileName = scalarExportFileName(result.fileName || `address-private-keys-${result.networkId}-${result.lower}-${result.upper}.txt`, format);
+  const directoryHandle = downloadFolder.handle;
+  let browserContents = null;
+  let total;
+  if (result.native) {
+    // The canonical native job is TSV. CSV is a streamed download-time view,
+    // so switching formats does not require regenerating the server export.
+    total = Number(format === 'csv' ? nativeScalarExportByteCount(result.count, 'csv') : result.bytes);
+  } else {
+    try {
+      browserContents = format === 'csv' ? scalarTsvToCsv(result.text) : result.text;
+    } catch (error) {
+      boundedWallet.error = error?.message ?? String(error);
+      render();
+      return;
+    }
+    total = utf8ByteLength(browserContents);
+  }
+  if (!result.native && !directoryHandle) {
+    exportTextFile(fileName, browserContents, `${SCALAR_EXPORT_FORMATS[format].mimeType};charset=utf-8`);
     return;
   }
   boundedWallet.downloadBusy = true;
+  boundedWallet.downloadProgress = { phase: 'writing', completed: 0, total };
+  boundedWallet.error = '';
+  result.downloaded = false;
   render();
   try {
-    await streamNativeScalarExportDownload({
-      jobId: result.jobId,
-      accessToken: nativePuzzle.accessToken,
-      suggestedName: result.fileName,
-      showSaveFilePicker: globalThis.showSaveFilePicker?.bind(globalThis),
-    });
-    if (boundedWallet.result?.jobId === result.jobId) boundedWallet.result.downloaded = true;
+    const saved = result.native
+      ? await streamNativeScalarExportDownload({
+        jobId: result.jobId,
+        accessToken: nativePuzzle.accessToken,
+        suggestedName: fileName,
+        expectedBytes: total,
+        format,
+        onProgress: updateBoundedWalletDownloadProgress,
+        directoryHandle,
+        showSaveFilePicker: globalThis.showSaveFilePicker?.bind(globalThis),
+      })
+      : await saveTextToExportFolder({
+        directoryHandle,
+        suggestedName: fileName,
+        contents: browserContents,
+        onProgress: updateBoundedWalletDownloadProgress,
+      });
+    // The helper has closed the staging file and verified the final file size.
+    if (boundedWallet.result === result) {
+      result.downloaded = true;
+      result.savedFileName = saved.fileName;
+      result.savedFolderName = saved.folderName || directoryHandle?.name || '';
+      result.savedBytes = saved.bytes;
+    }
     boundedWallet.error = '';
   } catch (error) {
     boundedWallet.error = error?.name === 'AbortError'
-      ? 'Download cancelled; the server copy remains available.'
+      ? (result.native ? 'Download cancelled; the server copy remains available.' : 'Download cancelled; no export was saved.')
       : (error?.message ?? String(error));
   } finally {
     boundedWallet.downloadBusy = false;
+    boundedWallet.downloadProgress = null;
     render();
   }
 }
@@ -1447,7 +1615,7 @@ function render() {
     </section>`;
 
   app.innerHTML = `
-    <header class="topbar"><a class="brand" href="#overview" aria-label="Seedlab home"><span class="brand-mark">S</span><span>SEEDLAB<span class="brand-sub">/ EXCHANGE LAB</span></span></a><nav class="exchange-nav" aria-label="Main navigation"><a class="active" href="#overview">Overview</a><a href="#setup-card">Wallet lab</a><a href="#derivation-pipeline">Derivation</a><a href="#campaign-status">Campaign status</a><a href="#native-puzzle">Scanner</a><a href="#public-key-search">Public-key search</a><a href="#search-lab">Address search</a></nav><div class="topbar-meta"><button class="space-launch-button" id="open-wallet-space" type="button" title="Open the interactive 3D public-address map">3D Space <span aria-hidden="true">↗</span></button><span class="live-dot"></span><span>LOCAL SESSION</span><span class="network-chip">${activeNetwork.shortLabel}</span></div></header>
+    <header class="topbar"><a class="brand" href="#overview" aria-label="Seedlab home"><span class="brand-mark">S</span><span>SEEDLAB<span class="brand-sub">/ EXCHANGE LAB</span></span></a><nav class="exchange-nav" aria-label="Main navigation"><a class="active" href="#overview">Overview</a><a href="#setup-card">Wallet lab</a><a href="#derivation-pipeline">Derivation</a><a href="#campaign-status">Campaign status</a><a href="#native-puzzle">Scanner</a><a href="#public-key-search">Public-key search</a><a href="#search-lab">Address search</a><a href="/auditor.html">Security auditor ↗</a><a href="/quantum.html">Quantum lab ↗</a></nav><div class="topbar-meta"><button class="space-launch-button" id="open-wallet-space" type="button" title="Open the interactive 3D public-address map">3D Space <span aria-hidden="true">↗</span></button><span class="live-dot"></span><span>LOCAL SESSION</span><span class="network-chip">${activeNetwork.shortLabel}</span></div></header>
     <main class="page-shell" id="overview">
       <div class="page-heading"><div><div class="eyebrow">WALLET ENGINE <span class="eyebrow-slash">/</span> DERIVATION & SEARCH</div><h1>Crypto Wallet Lab</h1><p>Explore address derivation, public-key recovery, and bounded-search algorithms in a trading-terminal style workspace.</p></div><div class="session-chip"><span class="session-dot"></span>${wallet.stage ? `DERIVATION ${String(Math.min(wallet.stage, 5)).padStart(2, '0')} / 05` : 'ENGINE READY'}</div></div>
       <div class="security-banner"><span class="alert-mark">!</span><p><strong>Public HTTP learning demo.</strong> The local derivation lab keeps secret values in this browser. The “Scan on server” upload sends your file to the server (S3 + Lambda) for scanning and is <strong>not</strong> stored permanently — only send test data, never real wallet secrets.</p></div>
@@ -1681,6 +1849,19 @@ function render() {
   });
   document.querySelector('#search-lower')?.addEventListener('input', (event) => { searchLower = event.target.value; });
   document.querySelector('#search-upper')?.addEventListener('input', (event) => { searchUpper = event.target.value; });
+  document.querySelector('#bounded-wallet-mode')?.addEventListener('change', (event) => {
+    boundedWalletSelection.mode = event.target.value === 'random' ? 'random' : 'all';
+    render();
+  });
+  document.querySelector('#bounded-wallet-sample-count')?.addEventListener('input', (event) => {
+    boundedWalletSelection.sampleCount = event.target.value;
+  });
+  document.querySelector('#bounded-wallet-format')?.addEventListener('change', (event) => {
+    boundedWalletSelection.format = normalizeScalarExportFormat(event.target.value);
+    render();
+  });
+  document.querySelector('#choose-download-folder')?.addEventListener('click', chooseDownloadFolder);
+  document.querySelector('#clear-download-folder')?.addEventListener('click', clearDownloadFolder);
   document.querySelector('#generate-bounded-wallet')?.addEventListener('click', generateBoundedWallet);
   document.querySelector('#stop-bounded-wallet')?.addEventListener('click', stopBoundedWalletGeneration);
   document.querySelector('#download-bounded-wallet')?.addEventListener('click', downloadBoundedWallet);

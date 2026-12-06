@@ -11,6 +11,33 @@ npm run dev
 
 Open the URL Vite prints (localhost is a secure context for browser cryptography). Build with `npm run build`.
 
+## Wallet Security Auditor + Immunefi research workspace
+
+A separate page at **`/auditor.html`** adds offline entropy auditing, static source-code triage, an official Immunefi program snapshot with scope tracking, and a responsible-disclosure report builder. The existing lab, exporter, search workers and APIs are unchanged; the top bar links to the new page.
+
+```sh
+npm run audit:demo       # complete synthetic CLI demonstration + verified ZIP
+npm run test:security    # auditor regression suite
+npm run dev              # then open /auditor.html
+```
+
+The auditor tests raw generator output and authorized source only. It does not search funded wallets, check balances or recover third-party keys. Statistical signals and static rule matches are triage leads, not confirmed vulnerabilities or bounty eligibility. See [Security Auditor guide](docs/security-auditor.md) for browser/CLI execution, production deployment, data handling, limits and official sources.
+
+## Shor N=15 Quantum Lab
+
+A separate page at **`/quantum.html`** implements the educational N=15 factoring demo: an exact browser statevector simulation plus an optional local Qiskit Aer runner, phase-estimation visualization, continued-fraction period inference and GCD verification. It factors the fixed integer 15 only; there are no wallet, address or key inputs, and it does not run on quantum hardware. Existing processes are unchanged.
+
+```sh
+bash scripts/setup-shors-lab.sh                 # isolated .runtime/quantum-venv
+npm run quantum:shor -- --base 7 --seed 42 --shots 128
+npm run server:quantum                          # optional API for the page's Qiskit mode
+npm run test:quantum                            # JS core/API contracts
+npm run test:quantum:python                     # real Qiskit/Aer tests
+npm run dev                                     # then open /quantum.html
+```
+
+See [Shor N=15 guide](docs/shors-n15.md) for execution, API limits, deployment notes and the corrections made to the original snippet.
+
 ## Address profiles
 
 | Profile | Derivation path | Address construction |
@@ -50,7 +77,7 @@ The 64 × 64 × 64 projection is calculated with exact integer arithmetic from p
 
 For EVM profiles, the input also accepts a validated 33-byte compressed or 64/65-byte uncompressed secp256k1 public key and calculates its address directly, without searching. For addresses, choose inclusive decimal scalar bounds from 1 to the secp256k1 curve order minus one (slightly below 2²⁵⁶); the default is 1–10,000. The local worker pool partitions the interval without gaps, uses at most eight workers (and no more workers than candidates), stops at the first match, and reports progress and a measured rate. The Stop control cancels at chunk boundaries. Every network profile has a **Choose batch TXT** option: upload up to 10,000 address entries in a file of at most 5 MB, one per line or separated by spaces, commas, semicolons, or tabs. Each entry is validated for the selected network, duplicates are removed, and each candidate is compared with all targets in one pass. Ethereum files may additionally contain `address,tx_hash` rows for public-key extraction; other networks accept addresses only. Public keys pasted into an address batch are rejected rather than silently searched as addresses. Files and candidate searches stay in the browser. Both searches allow editing the bounds during a run; edits apply to the next run, not the active one.
 
-The same inclusive bounds can enumerate every scalar without an artificial row cap: click **Generate all addresses + private keys**, watch progress, then click **Download TXT**. The app derives the selected network’s address and exports the corresponding 32-byte private key for every scalar in ascending order. The headerless TXT contains only `address<TAB>0x…64_hex_character_private_key` on each line—no public keys, decimal scalars, bounds, labels, or other metadata. With the independent EC2 export service installed, Ethereum uses native C, reports server progress, and streams the authenticated download directly to a chosen local file without a whole-file browser Blob. Its server copy is owner-only and expires after 30 minutes; **Delete server copy** removes it sooner. Other networks use the slower browser generator and hold the complete result in memory. Native UI generation sends only the selected bounds to your own EC2 service; non-Ethereum browser generation is not uploaded. **The downloaded file is sensitive: anyone with it can control the addresses.** Small or known intervals are trivial to search, so their keys must not hold real funds.
+The same inclusive bounds can enumerate every scalar without an artificial row cap, or export an exact **Random sample** of unique entries: choose **All entries in range** or **Random sample**, enter the random entry count (for example `500000` means 500,000 rows / 5 lakh), click **Generate**, watch progress, choose **Download format → TXT or CSV**, then click **Download TXT** / **Download CSV**. The app derives the selected network’s address and exports the corresponding 32-byte private key for every scalar in ascending order. The headerless TXT contains only `address<TAB>0x…64_hex_character_private_key` on each line—no public keys, decimal scalars, bounds, labels, or other metadata. CSV adds an `address,private_key` header and comma-separated rows for spreadsheet/database import; it is converted at download time from the same completed job, so you can switch formats without regenerating. CSV does not remove editor or spreadsheet limits: Notepad may still fail on huge files, and Excel stops at about 1,048,576 rows, so use a large-file/streaming viewer, database import, or smaller split exports when needed. With the independent EC2 export service installed, Ethereum uses native C, reports server progress, and streams the authenticated download directly to a chosen local file without a whole-file browser Blob. Before starting, the UI verifies that the backend exporter supports wide-range random samples; the static-site deploy alone does not update that separate C service, so an old backend must be rebuilt with the scalar-export installer. Optionally use **Choose folder** in the panel to send every export directly into one folder you pick — for example `D:\SeedlabExports` on your `D:` drive. The browser only exposes the folder name, never the full path, and a web page cannot change the browser’s global download drive; for all downloads use Chrome/Edge Settings → Downloads → Location. The folder choice lasts for the current page session, repeats are saved as `name-2.txt` or `name-2.csv` rather than overwriting, and **Use browser default** clears it. Keep the tab open until **Saved and verified** appears: Chromium may show a temporary `.crswap` staging file while the final TXT/CSV is being committed, and the app checks the saved file size before reporting success. Its server copy is owner-only and expires after 30 minutes; **Delete server copy** removes it sooner. Other networks use the slower browser generator and hold the complete result in memory. Native UI generation sends only the selected bounds to your own EC2 service; non-Ethereum browser generation is not uploaded. **The downloaded file is sensitive: anyone with it can control the addresses.** Small or known intervals are trivial to search, so their keys must not hold real funds.
 
 ### Large local scalar export without browser storage limits
 
