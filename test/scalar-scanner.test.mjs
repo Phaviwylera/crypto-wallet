@@ -2,7 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { secp256k1 } from '@noble/curves/secp256k1.js';
+import { normalizeZ } from '@noble/curves/abstract/curve.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import { scalarScannerSectionMarkup } from '../src/scalar-scanner/section.js';
+import {
+  SECP256K1_ORDER,
+  TOY_CURVES,
+  birthdayProbabilityDisplay,
+  formatDuration,
+  formatPrivateKeyHex,
+  initSecpPoint,
+  modInverse,
+  parseEthereumAddress,
+  parseSecp256k1PublicKey,
+  runToyRhoSync,
+  solveLinearCongruence,
+  stepSecpRho,
+  toyMul,
+  validateRhoOptions,
+  validateTargetPair,
+} from '../src/scalar-scanner/rho-core.js';
 
 test('Scalar scanner has its own page entry, CSP and Vercel rewrites', async () => {
   const vite = await readFile(new URL('../vite.config.js', import.meta.url), 'utf8');
@@ -34,11 +54,178 @@ test('main lab renames Scanner to Native scanner and adds Scalar scanner tab and
   const section = scalarScannerSectionMarkup();
   assert.match(section, /id="scalar-scanner"/);
   assert.match(section, /href="\/scalar-scanner\.html"/);
+  assert.match(section, /Pollard’s Rho/);
 
   const quantum = await readFile(new URL('../src/quantum/main.js', import.meta.url), 'utf8');
   assert.match(quantum, /href="\/scalar-scanner\.html">Scalar scanner<\/a>/);
   const auditor = await readFile(new URL('../src/security/main.js', import.meta.url), 'utf8');
   assert.match(auditor, /href="\/scalar-scanner\.html"/);
+});
+
+test('no third-party target address or fake hardcoded return 10000000 exists in Scalar scanner code', async () => {
+  const files = ['../scalar-scanner.html', '../src/scalar-scanner/main.js', '../src/scalar-scanner/rho-core.js', '../src/scalar-scanner/rho-worker.js', '../src/scalar-scanner/section.js'];
+  for (const rel of files) {
+    const content = await readFile(new URL(rel, import.meta.url), 'utf8');
+    assert.doesNotMatch(content, /ae38b2153413f1f8438340963f298e39e3b25e04/i, rel);
+    assert.doesNotMatch(content, /04009c23b8a9e90ed79060eb6833dd90/i, rel);
+  }
+});
+
+test('validates Ethereum addresses and uncompressed/compressed secp256k1 public keys', () => {
+  // Generator G (scalar d = 1) is the standard public secp256k1 base point.
+  const baseUncompressed = `0x${bytesToHex(secp256k1.Point.BASE.toBytes(false))}`;
+  const baseCompressed = `0x${bytesToHex(secp256k1.Point.BASE.toBytes(true))}`;
+  const expectedAddr = '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf';
+
+  const parsedU = parseSecp256k1PublicKey(baseUncompressed);
+  assert.equal(parsedU.valid, true);
+  assert.equal(parsedU.format, 'uncompressed');
+  assert.equal(parsedU.derivedAddress, expectedAddr);
+
+  const parsedC = parseSecp256k1PublicKey(baseCompressed);
+  assert.equal(parsedC.valid, true);
+  assert.equal(parsedC.format, 'compressed');
+  assert.equal(parsedC.derivedAddress, expectedAddr);
+
+  assert.equal(parseEthereumAddress(expectedAddr).checksumStatus, 'valid');
+  assert.equal(parseEthereumAddress(expectedAddr.toLowerCase()).checksumStatus, 'unchecked');
+  assert.equal(parseEthereumAddress('0x7e5F4552091A69125d5DfCb7b8C2659029395Bdf').checksumStatus, 'mismatch');
+
+  const ok = validateTargetPair(expectedAddr, baseUncompressed);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.addressMatched, true);
+
+  const emptyAddr = validateTargetPair('', baseCompressed);
+  assert.equal(emptyAddr.valid, true);
+  assert.equal(emptyAddr.effectiveAddress, expectedAddr);
+
+  const mismatch = validateTargetPair('0x0000000000000000000000000000000000000001', baseUncompressed);
+  assert.equal(mismatch.valid, false);
+  assert.equal(mismatch.addressMatched, false);
+
+  const badPoint = parseSecp256k1PublicKey(`0x04${'00'.repeat(64)}`);
+  assert.equal(badPoint.valid, false);
+});
+
+test('validates rho options and rejects out-of-range iterations or zero seed pair', () => {
+  const valid = validateRhoOptions({ maxIterations: '2,000,000', startA: '1', startB: '0' });
+  assert.equal(valid.maxIterations, 2_000_000);
+  assert.equal(valid.startA, 1n);
+  assert.equal(valid.startB, 0n);
+
+  assert.throws(() => validateRhoOptions({ maxIterations: '0' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '999999999' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '10', startA: '0', startB: '0' }));
+  assert.throws(() => validateRhoOptions({ maxIterations: '10', startA: SECP256K1_ORDER.toString(), startB: '1' }));
+});
+
+test('modular inverse and linear congruence solve valid collisions and flag degenerate ones', () => {
+  const inv = modInverse(7n, 1093n);
+  assert.equal((7n * inv) % 1093n, 1n);
+
+  // Pick secret d = 317 mod 1093, two representations of same point:
+  // aT + bT*d === aH + bH*d (mod 1093)
+  const d = 317n;
+  const n = 1093n;
+  const bT = 12n;
+  const bH = 55n;
+  const aH = 100n;
+  const aT = (aH + (bH - bT) * d) % n;
+  const solved = solveLinearCongruence(aT, bT, aH, bH, n);
+  assert.equal(solved.solvable, true);
+  assert.equal(solved.scalar, d);
+
+  const degenerate = solveLinearCongruence(10n, 42n, 10n, 42n, n);
+  assert.equal(degenerate.solvable, false);
+  assert.match(degenerate.reason, /Degenerate collision/);
+});
+
+test('stepSecpRho preserves invariant R = a*G + b*P across all branches including infinity', () => {
+  const G = secp256k1.Point.BASE;
+  const d = 424242n;
+  const P = G.multiply(d);
+  let pt = initSecpPoint(3n, 5n, P);
+  let a = 3n;
+  let b = 5n;
+  const seen = new Set();
+
+  for (let i = 0; i < 60; i += 1) {
+    const norm = pt.is0() ? pt : normalizeZ(secp256k1.Point, [pt])[0];
+    const next = stepSecpRho(norm, a, b, P);
+    seen.add(next.branch);
+    pt = next.point;
+    a = next.a;
+    b = next.b;
+    const expectedScalar = (a + b * d) % SECP256K1_ORDER;
+    const expectedPoint = expectedScalar === 0n ? secp256k1.Point.ZERO : G.multiply(expectedScalar);
+    assert.equal(pt.equals(expectedPoint), true, `invariant broke at step ${i + 1} (${next.branch})`);
+  }
+  assert.ok(seen.has('dbl') && seen.has('addG') && seen.has('addP'), `expected all 3 branches, got ${[...seen]}`);
+
+  // Explicitly test point-at-infinity branch preserving invariant.
+  const infStep = stepSecpRho(secp256k1.Point.ZERO, 9n, 4n, P);
+  assert.equal(infStep.branch, 'inf');
+  assert.equal(infStep.point.equals(G), true);
+  assert.equal(infStep.a, 10n);
+  assert.equal(infStep.b, 4n);
+});
+
+test('all built-in toy curves are valid prime-order y² = x³ + 7 (mod p) curves and Pollard Rho solves discrete logs', () => {
+  for (const curve of TOY_CURVES) {
+    assert.equal((curve.G.y * curve.G.y - (curve.G.x ** 3n + 7n)) % curve.p, 0n, curve.id);
+    assert.equal(toyMul(curve.n, curve.G, curve.p), null, curve.id);
+  }
+
+  for (const [curveId, secret] of [['toy-11', 731n], ['toy-15', 12345n], ['toy-16', 44444n]]) {
+    let result = null;
+    for (let seed = 1n; seed <= 5n; seed += 1n) {
+      result = runToyRhoSync({ curveId, secretScalar: secret, maxIterations: 25_000, startA: seed, startB: seed - 1n });
+      if (result.status === 'collision') break;
+    }
+    assert.equal(result.status, 'collision', curveId);
+    assert.equal(result.verified, true, curveId);
+    assert.equal(result.scalar, secret, curveId);
+  }
+});
+
+test('rho-worker solves a toy curve collision and terminates honestly on bounded secp256k1 timeout', async () => {
+  const messages = [];
+  let resolveDone;
+  globalThis.self = {
+    postMessage: (msg) => {
+      messages.push(msg);
+      if (msg.type !== 'progress' && resolveDone) resolveDone(msg);
+    },
+  };
+  await import('../src/scalar-scanner/rho-worker.js');
+
+  const toyResult = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'start', runId: 1, mode: 'toy', curveId: 'toy-11', secretScalar: '519', maxIterations: 10_000, startA: '1', startB: '0', chunkSize: 100 } });
+  });
+  assert.equal(toyResult.type, 'collision');
+  assert.equal(toyResult.verified, true);
+  assert.equal(toyResult.scalarDecimal, '519');
+  assert.ok(toyResult.elapsedMs > 0);
+
+  // Small secp256k1 run must hit timeout honestly and NEVER emit a fake scalar like 10000000.
+  const pubHex = `0x${bytesToHex(secp256k1.Point.BASE.multiply(42n).toBytes(false))}`;
+  const secpResult = await new Promise((resolve) => {
+    resolveDone = resolve;
+    self.onmessage({ data: { type: 'start', runId: 2, mode: 'secp256k1', publicKeyHex: pubHex, maxIterations: 15, startA: '1', startB: '0', chunkSize: 5 } });
+  });
+  assert.equal(secpResult.type, 'timeout');
+  assert.equal(secpResult.iteration, 15);
+  assert.equal(secpResult.scalarDecimal, undefined);
+  assert.equal(secpResult.branchCounts.dbl + secpResult.branchCounts.addG + secpResult.branchCounts.addP + secpResult.branchCounts.inf, 45);
+});
+
+test('formatting helpers render elapsed time, hex private key, and birthday probabilities cleanly', () => {
+  assert.equal(formatDuration(0), '00:00.0');
+  assert.equal(formatDuration(65432), '01:05.4');
+  assert.equal(formatDuration(3661900), '1h 01:01.9');
+  assert.equal(formatPrivateKeyHex(255n), `0x${'0'.repeat(62)}ff`);
+  assert.match(birthdayProbabilityDisplay(6_000_000, SECP256K1_ORDER), /e-\d+%/);
 });
 
 test('production Node server serves the Scalar scanner page when built', async () => {
