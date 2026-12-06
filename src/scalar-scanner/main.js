@@ -1022,6 +1022,7 @@ function render() {
       <a href="/">Wallet lab</a>
       <a href="/#native-puzzle">Native scanner</a>
       <a class="active" href="/scalar-scanner.html" aria-current="page">Scalar scanner</a>
+      <a href="/mitm-scanner.html">MITM scanner</a>
       <a href="/auditor.html">Security auditor</a>
       <a href="/quantum.html">Quantum lab</a>
     </nav>

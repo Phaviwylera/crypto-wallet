@@ -43,6 +43,7 @@ export default defineConfig({
       input: {
         main: new URL('./index.html', import.meta.url).pathname,
         scalarScanner: new URL('./scalar-scanner.html', import.meta.url).pathname,
+        mitmScanner: new URL('./mitm-scanner.html', import.meta.url).pathname,
         auditor: new URL('./auditor.html', import.meta.url).pathname,
         quantum: new URL('./quantum.html', import.meta.url).pathname,
       },
