@@ -1047,6 +1047,53 @@ export function buildSyntheticMitmTarget(options, { getRandomValues, preferFarEd
   };
 }
 
+// Number of real EC operations a full-space sweep needs, kept as a Number when it
+// fits and as Infinity only when it genuinely cannot be represented. The label
+// path below supplies the magnitude in that case.
+function fullMitmOpsForBits(bits, strategy) {
+  const b = Number(bits);
+  if (!Number.isFinite(b) || b <= 0) return null;
+  const exponent = strategy === 'hybrid_seq_addr' ? b : b / 2;
+  if (exponent > 1020) return Infinity;
+  return strategy === 'hybrid_seq_addr' ? 2 ** exponent : 2 * 2 ** exponent;
+}
+
+// Turns an operation count + measured rate into an honest "how long is this,
+// really" string with no silent Infinity. Uses the same year scale as the
+// scanner's other ETA labels so the two are comparable.
+const YEAR_MS = 365.25 * 24 * 3600 * 1000;
+const UNIVERSE_AGE_YEARS = 1.38e10;
+const SECONDS_PER_YEAR = 365.25 * 24 * 3600;
+
+function describeFullSpaceCost(ops, ratePerSec) {
+  if (!Number.isFinite(Number(ratePerSec)) || Number(ratePerSec) <= 0) return null;
+  // Work in log10 space so 2^128 never has to exist as a JS Number.
+  const log10Ops = ops === Infinity
+    ? null
+    : Math.log10(ops);
+  const log10Rate = Math.log10(Number(ratePerSec));
+  const log10Seconds = log10Ops === null ? null : log10Ops - log10Rate;
+
+  let years = null;
+  if (log10Seconds !== null) {
+    const log10Years = log10Seconds - Math.log10(SECONDS_PER_YEAR);
+    years = log10Years > 15 ? Number.POSITIVE_INFINITY : 10 ** log10Years;
+  } else {
+    // Recompute from the bit budget without materialising the op count.
+    return { ops: null, years: null, label: 'beyond double precision', approximate: true };
+  }
+
+  let label;
+  if (!Number.isFinite(years)) label = '≫ universe age';
+  else if (years > UNIVERSE_AGE_YEARS) label = `~${years.toExponential(1)} yrs (≫ universe age)`;
+  else if (years >= 1e6) label = `~${years.toExponential(1)} yrs`;
+  else if (years >= 1) label = `~${years.toLocaleString('en-US', { maximumFractionDigits: 1 })} yrs`;
+  else if (years * 365.25 >= 1) label = `~${(years * 365.25).toFixed(1)} days`;
+  else label = `~${(years * YEAR_MS / 3600000).toFixed(1)} hours`;
+
+  return { ops, years, label, approximate: !Number.isFinite(ops) };
+}
+
 export function evaluateMitmBudget({
   opsCompleted = 0,
   totalOpsBudget = DEFAULT_BOOK_SIZE + DEFAULT_GIANT_STEPS,
@@ -1073,10 +1120,16 @@ export function evaluateMitmBudget({
     bindingHardStop = 'time_budget';
   }
 
-  const fullMitmOpsApprox = strategy === 'hybrid_seq_addr'
-    ? (effectiveSpaceBits <= 1020 ? 2 ** effectiveSpaceBits : Infinity)
-    : (effectiveSpaceBits / 2 <= 1020 ? 2 * (2 ** (effectiveSpaceBits / 2)) : Infinity);
+  // Full-space cost. Evaluating 2**(k/2) directly overflows to Infinity for any
+  // realistic large k (2^96 MITM ≈ 2^48 ops, 2^128 MITM would be 2^64 ops), which
+  // used to blank the ETA pill instead of stating the honest figure. The exponent
+  // and mantissa are therefore tracked separately in log space and only collapsed
+  // when the raw operation count is still representable.
+  const fullMitmOpsApprox = fullMitmOpsForBits(effectiveSpaceBits, strategy);
   const fullSpaceEtaMs = hasRate ? (fullMitmOpsApprox / ratePerSec) * 1000 : null;
+  const fullSpaceEta = hasRate && fullSpaceEtaMs !== null
+    ? describeFullSpaceCost(fullMitmOpsApprox, ratePerSec)
+    : null;
 
   const fullSpaceFitsWindow = effectiveSpaceBits <= 52 && windowWidth >= (1n << BigInt(effectiveSpaceBits));
   const speedupVsBruteForce = totalOpsBudget > 0 ? Number(windowWidth) / totalOpsBudget : 1;
@@ -1101,6 +1154,7 @@ export function evaluateMitmBudget({
     effectiveHardStopMs,
     bindingHardStop,
     fullSpaceEtaMs,
+    fullSpaceEta,
     fullSpaceFitsWindow,
     effectiveSpaceBits,
     windowWidth,

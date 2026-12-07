@@ -587,3 +587,44 @@ test('production Node server serves the MITM scanner page when built', async () 
   assert.equal(response.status, 200);
   assert.match(await response.text(), /Seedlab MITM Scanner/);
 });
+
+test('full-space ETA stays honest past 2^63 instead of blanking to Infinity', () => {
+  const at = (bits, ratePerSec = 1_000_000) => evaluateMitmBudget({
+    effectiveSpaceBits: bits,
+    windowWidth: 1n << BigInt(Math.min(bits, 47)),
+    totalOpsBudget: 5_000_000,
+    ratePerSec,
+  });
+
+  // 2^26: a real, reachable MITM cost.
+  const small = at(26);
+  assert.ok(small.fullSpaceEta);
+  assert.equal(typeof small.fullSpaceEta.label, 'string');
+  assert.match(small.fullSpaceEta.label, /hours|days/);
+
+  // 2^64: must be a finite figure, not "measuring…" or a bare space label.
+  const k64 = at(64);
+  assert.ok(k64.fullSpaceEta);
+  assert.equal(k64.fullSpaceEta.label.includes('space'), false);
+  assert.match(k64.fullSpaceEta.label, /yrs|days|hours/);
+
+  // 2^96: the value a user was actually advised to try. A full MITM needs
+  // 2 * 2^48 = 2^49 real EC ops; at 1M ops/s that is ~17.8 years (5.63e14 divided
+  // by 3.156e13 ms per year) — it must be represented, not collapsed to Infinity.
+  const k96 = at(96);
+  assert.ok(k96.fullSpaceEta);
+  assert.equal(k96.fullSpaceEta.ops, 2 ** 49);
+  assert.equal(k96.fullSpaceEta.label, '~17.8 yrs');
+  assert.equal(k96.fullSpaceFitsWindow, false);
+
+  // 2^128 and 2^256 still produce labels rather than null/NaN.
+  for (const bits of [128, 200, 256]) {
+    const b = at(bits);
+    assert.ok(b.fullSpaceEta, `bits ${bits}`);
+    assert.doesNotMatch(b.fullSpaceEta.label, /NaN|Infinity|undefined|space/);
+  }
+  assert.match(at(256).fullSpaceEta.label, /universe age|yrs/);
+
+  // No measured rate means no invented figure.
+  assert.equal(at(96, 0).fullSpaceEta, null);
+});
