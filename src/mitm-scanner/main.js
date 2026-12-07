@@ -548,6 +548,9 @@ function hardEtaLabel(run, budget) {
 }
 
 function fullSpaceEtaLabel(run, budget) {
+  // Prefer the honest, magnitude-safe label (works past 2^63, where a raw
+  // millisecond figure can no longer be represented).
+  if (budget.fullSpaceEta?.label) return budget.fullSpaceEta.label;
   if (run && budget.fullSpaceEtaMs !== null) return formatLongEta(budget.fullSpaceEtaMs);
   return budget.effectiveSpaceBits > 40
     ? `2^${budget.effectiveSpaceBits} space`
